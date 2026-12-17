@@ -1,0 +1,14 @@
+# 模型与二进制大文件不入库（ModelScope 可下 + 转换脚本可复现）
+*.rkllm
+*.rknn
+*.onnx
+*.safetensors
+*.bin
+*.gguf
+*.npy
+__pycache__/
+*.pyc
+server.log
+*.log
+embed_out.bin
+lib/
