@@ -33,14 +33,40 @@ static int keep_history = 1;
 static string last_answer;
 
 static int sock_cb_ctx = 0;  // fd to stream answers to, 0 = stdout
+static RKLLMPerfStat g_perf = {};
+
+static void send_line(int fd, const string &s);
+
 static int llm_cb(RKLLMResult *result, void *userdata, LLMCallState state)
 {
     if (state == RKLLM_RUN_NORMAL && result->text) {
         last_answer += result->text;
         if (sock_cb_ctx) { string t = result->text; send(sock_cb_ctx, t.data(), t.size(), 0); }
         else printf("%s", result->text);
+    } else if (state == RKLLM_RUN_FINISH && result) {
+        g_perf = result->perf;
     }
     return 0;
+}
+
+static void send_perf(int fd);
+
+static void send_perf(int fd)
+{
+    char pbuf[192];
+    snprintf(pbuf, sizeof(pbuf), "PERF prefill=%.0fms/%dtok gen=%.0fms/%dtok mem=%.0fMB",
+             g_perf.prefill_time_ms, g_perf.prefill_tokens,
+             g_perf.generate_time_ms, g_perf.generate_tokens, g_perf.memory_usage_mb);
+    send_line(fd, pbuf);
+}
+
+static void log_nn_perf(rknn_context ctx, const char *tag)
+{
+    rknn_perf_detail det;
+    memset(&det, 0, sizeof(det));
+    if (rknn_query(ctx, RKNN_QUERY_PERF_DETAIL, &det, sizeof(det)) == RKNN_SUCC && det.perf_data)
+        fprintf(stderr, "[NPPROF %s] %.*s\n", tag, (int)det.data_len, det.perf_data);
+    fflush(stderr);
 }
 
 static long long ms_since(chrono::high_resolution_clock::time_point t)
@@ -110,6 +136,7 @@ static void run_ask(int fd, const string &question, bool text_only, bool allow_v
     ip.keep_history = keep_history;
     auto a0 = chrono::high_resolution_clock::now();
     rkllm_run(llmHandle, &in, &ip, NULL);
+    send_perf(fd);
     send_line(fd, "ANS " + last_answer);
     send_line(fd, "ATIME " + to_string(ms_since(a0)));
     sock_cb_ctx = 0;
@@ -122,7 +149,7 @@ int main(int argc, char **argv)
     int port = atoi(argv[3]);
     const char *audio_path = (argc > 4) ? argv[4] : NULL;
 
-    int ret = rknn_init(&rctx, (void *)rknn_path, 0, 0, NULL);
+    int ret = rknn_init(&rctx, (void *)rknn_path, 0, RKNN_FLAG_COLLECT_PERF_MASK, NULL);
     if (ret < 0) { printf("rknn_init fail %d\n", ret); return 1; }
     rknn_set_core_mask(rctx, RKNN_NPU_CORE_0_1_2);
     rknn_tensor_attr in_attr, out_attr;
@@ -140,7 +167,7 @@ int main(int argc, char **argv)
     img_vec.resize(NTOK * EDIM);
 
     if (audio_path && audio_path[0]) {
-        if (rknn_init(&actx, (void *)audio_path, 0, 0, NULL) < 0) { printf("audio rknn_init fail\n"); return 1; }
+        if (rknn_init(&actx, (void *)audio_path, 0, RKNN_FLAG_COLLECT_PERF_MASK, NULL) < 0) { printf("audio rknn_init fail\n"); return 1; }
         rknn_set_core_mask(actx, RKNN_NPU_CORE_0_1_2);
         rknn_tensor_attr &ai = a_in_attr, &ao = a_out_attr;
         ai.index = 0; rknn_query(actx, RKNN_QUERY_INPUT_ATTR, &ai, sizeof(ai));
@@ -219,7 +246,9 @@ int main(int argc, char **argv)
                 memcpy(a_vec.data(), a_out->virt_addr, ATOK * EDIM * 4);
                 long long vms = ms_since(v0);
                 send_line(fd, "VTIME " + to_string(vms));
+                log_nn_perf(actx, "audio-joint");
                 // vision: encode if dirty, else reuse cached embeddings
+                bool include_image = !(kv_has_image && !dirty);
                 if (dirty) {
                     if (kv_has_image) rkllm_clear_kv_cache(llmHandle, 1, nullptr, nullptr);
                     memcpy(in_mem->virt_addr, pixels.data(), N * D * 4);
@@ -228,33 +257,37 @@ int main(int argc, char **argv)
                     memcpy(img_vec.data(), out_mem->virt_addr, NTOK * EDIM * 4);
                     dirty = false;
                     send_line(fd, "VTIME2 " + to_string(ms_since(vv0)));
+                    log_nn_perf(rctx, "vision");
                 }
-                string prompt = "<image>屏幕内容如图。<audio>" + q;
+                string prompt = include_image ? ("<image>屏幕内容如图。<audio>" + q) : ("<audio>" + q);
                 last_answer.clear(); sock_cb_ctx = 0;
                 RKLLMInput in; memset(&in, 0, sizeof(in));
                 RKLLMInferParam ip; memset(&ip, 0, sizeof(ip));
                 in.role = "user";
                 in.input_type = RKLLM_INPUT_MULTIMODAL;
                 in.multimodal_input.prompt = (char *)prompt.c_str();
-                in.multimodal_input.image.image_embed = img_vec.data();
-                in.multimodal_input.image.n_image_tokens = NTOK;
-                in.multimodal_input.image.n_image = 1;
-                in.multimodal_input.image.image_start = "<|vision_start|>";
-                in.multimodal_input.image.image_end = "<|vision_end|>";
-                in.multimodal_input.image.image_content = "<|image_pad|>";
-                in.multimodal_input.image.image_height = side;
-                in.multimodal_input.image.image_width = side;
+                if (include_image) {
+                    in.multimodal_input.image.image_embed = img_vec.data();
+                    in.multimodal_input.image.n_image_tokens = NTOK;
+                    in.multimodal_input.image.n_image = 1;
+                    in.multimodal_input.image.image_start = "<|vision_start|>";
+                    in.multimodal_input.image.image_end = "<|vision_end|>";
+                    in.multimodal_input.image.image_content = "<|image_pad|>";
+                    in.multimodal_input.image.image_height = side;
+                    in.multimodal_input.image.image_width = side;
+                    kv_has_image = (keep_history == 1);
+                } // else: screen already in KV, only append audio tokens
                 in.multimodal_input.audio.audio_embed = a_vec.data();
                 in.multimodal_input.audio.n_audio_tokens = ATOK;
                 in.multimodal_input.audio.n_audio = 1;
                 in.multimodal_input.audio.audio_start = "<|audio_start|>";
                 in.multimodal_input.audio.audio_end = "<|audio_end|>";
                 in.multimodal_input.audio.audio_content = "<|audio_pad|>";
-                kv_has_image = (keep_history == 1);
                 ip.mode = RKLLM_INFER_GENERATE;
                 ip.keep_history = keep_history;
                 auto a0 = chrono::high_resolution_clock::now();
                 rkllm_run(llmHandle, &in, &ip, NULL);
+                send_perf(fd);
                 sock_cb_ctx = 0;
                 send_line(fd, "ANS " + last_answer);
                 send_line(fd, "ATIME " + to_string(ms_since(a0)));
@@ -271,6 +304,7 @@ int main(int argc, char **argv)
                 memcpy(a_vec.data(), a_out->virt_addr, ATOK * EDIM * 4);
                 long long vms = ms_since(v0);
                 send_line(fd, "VTIME " + to_string(vms));
+                log_nn_perf(actx, "audio");
                 string prompt = "<audio>" + q;
                 last_answer.clear(); sock_cb_ctx = 0;
                 RKLLMInput in; memset(&in, 0, sizeof(in));

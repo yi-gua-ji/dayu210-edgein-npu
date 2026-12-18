@@ -144,9 +144,15 @@ def send_cmd(cmd, payload=None, expect_stream=True):
         sock.sendall((cmd + "\n").encode("utf-8"))
         if payload:
             sock.sendall(payload)
-        result = {"vtime": None, "answer": "", "atime": None}
+        result = {"vtime": None, "answer": "", "atime": None, "perf": None}
         while True:
             line = recv_line(sock)
+            if line.startswith(("PERF ", "VTIME2 ", "NPPROF ")):
+                if line.startswith("PERF "):
+                    result["perf"] = line[5:]
+                elif line.startswith("VTIME2 "):
+                    result.setdefault("vtime2", line.split()[1])
+                continue
             if result["answer"] and not line.startswith("ATIME "):
                 result["answer"] += "\n" + line
                 continue
@@ -277,6 +283,8 @@ def ask_common(prefix, q, tag):
             state["asked"] = True
             if res.get("vtime"):
                 log("视觉编码 " + res["vtime"] + " ms", "time")
+            if res.get("perf"):
+                log("LLM: " + res["perf"], "time")
             log("板: " + res["answer"], "bot")
             log("回答耗时 " + (res.get("atime") or "?") + " ms", "time")
             speak(res["answer"])
@@ -376,9 +384,18 @@ def mic_release():
             binp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mic_mel.bin")
             shape = mel_pc.wav_to_board_bin(wav, binp)
             data = open(binp, "rb").read()
-            res = send_cmd(f"AUDIO {len(data)} 请听我的语音提问，并直接回答。", data)
+            # 有画面且已预填充（或待预填充）→ 走联合推理；无画面 → 纯语音
+            if state.get("loaded"):
+                cmd = f"JOINT {len(data)} 请听我的语音提问，并结合屏幕内容直接回答。"
+            else:
+                cmd = f"AUDIO {len(data)} 请听我的语音提问，并直接回答。"
+            res = send_cmd(cmd, data)
             if res.get("vtime"):
                 log("语音编码 " + res["vtime"] + " ms", "time")
+            if res.get("vtime2"):
+                log("视觉编码 " + res["vtime2"] + " ms", "time")
+            if res.get("perf"):
+                log("LLM: " + res["perf"], "time")
             log("板: " + res["answer"], "bot")
             log("回答耗时 " + (res.get("atime") or "?") + " ms", "time")
             speak(res["answer"])
