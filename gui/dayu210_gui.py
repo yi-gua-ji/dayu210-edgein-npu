@@ -13,12 +13,18 @@ import time
 import tkinter as tk
 from tkinter import filedialog, scrolledtext, ttk
 
+import numpy as np
+import sounddevice as sd
 import win32com.client
 
 from vision_input import Image, prepare
 from PIL import ImageTk, ImageOps
+import mel_pc
+
 HDC = r"D:\tools\hdc\toolchains\hdc.exe"
 MEL_TEST = r"D:\BME\EdgeIN\PC\rkllm-pkg\board\mel_voice0.bin"
+MEL_FB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mel_fb.npy")
+mel_pc.load_filters(MEL_FB)
 
 # ---- PC TTS (Windows SAPI, offline, Huihui zh-CN) ----
 tts_q = queue.Queue()
@@ -324,6 +330,63 @@ def do_tts_toggle():
         tts_q.put("")  # purge: empty text cancels current speech
 
 
+# ---- 麦克风：按住说话，松开提交 ----
+mic_state = {"stream": None, "frames": []}
+
+
+def mic_press():
+    if mic_state["stream"]:
+        return
+    mic_state["frames"] = []
+
+    def cb(indata, frames, t, status):
+        mic_state["frames"].append(indata.copy())
+    mic_state["stream"] = sd.InputStream(samplerate=16000, channels=1,
+                                         dtype="float32", callback=cb)
+    mic_state["stream"].start()
+    mic_btn.config(text="🎤 正在录音…松开提交", bg="#ffd0d0")
+    log("录音中…（最长 10 秒）", "sys")
+    state["mic_deadline"] = time.time() + 10
+
+
+def mic_auto_check():
+    if mic_state["stream"] and time.time() > state.get("mic_deadline", 0):
+        mic_release()
+    else:
+        app.after(500, mic_auto_check)
+
+
+def mic_release():
+    st = mic_state.get("stream")
+    if not st:
+        return
+    mic_state["stream"] = None
+    st.stop(); st.close()
+    mic_btn.config(text="🎤 按住说话", bg=mic_btn.default_bg)
+    wav = np.concatenate(mic_state["frames"])[:, 0] if mic_state["frames"] else np.zeros(0, np.float32)
+    dur = len(wav) / 16000.0
+    if dur < 0.4:
+        log("录音太短（%.1f 秒），已忽略" % dur, "bot")
+        return
+    log("录音 %.1f 秒，提取特征并发送…" % dur, "sys")
+
+    def _t():
+        try:
+            state.update(loaded=False, asked=False)
+            binp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mic_mel.bin")
+            shape = mel_pc.wav_to_board_bin(wav, binp)
+            data = open(binp, "rb").read()
+            res = send_cmd(f"AUDIO {len(data)} 请听我的语音提问，并直接回答。", data)
+            if res.get("vtime"):
+                log("语音编码 " + res["vtime"] + " ms", "time")
+            log("板: " + res["answer"], "bot")
+            log("回答耗时 " + (res.get("atime") or "?") + " ms", "time")
+            speak(res["answer"])
+        except Exception as e:
+            log("出错: " + str(e), "bot")
+    run_async(_t)
+
+
 bar = tk.Frame(app); bar.pack(pady=2)
 tk.Button(bar, text="① 连接板端", width=12, command=do_connect).pack(side=tk.LEFT, padx=3)
 tk.Button(bar, text="② 选择图片加载", width=14, command=do_load_image).pack(side=tk.LEFT, padx=3)
@@ -334,6 +397,12 @@ tk.Button(bar, text="⑤ 语音测试", width=11, command=do_audio).pack(side=tk
 tk.Button(bar, text="清空上下文", width=10, command=do_clear).pack(side=tk.LEFT, padx=3)
 tts_btn = tk.Button(bar, text="🔊 朗读：开", width=11, command=do_tts_toggle)
 tts_btn.pack(side=tk.LEFT, padx=3)
+mic_btn = tk.Button(bar, text="🎤 按住说话", width=11)
+mic_btn.default_bg = mic_btn.cget("bg")
+mic_btn.pack(side=tk.LEFT, padx=3)
+mic_btn.bind("<ButtonPress-1>", lambda e: mic_press())
+mic_btn.bind("<ButtonRelease-1>", lambda e: mic_release())
+app.after(500, mic_auto_check)
 
 entry = tk.Entry(app, font=("Microsoft YaHei", 12)); entry.pack(fill=tk.X, padx=8, pady=4)
 entry.insert(0, "请简短描述图片中的主要内容。")

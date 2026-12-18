@@ -205,9 +205,13 @@ int main(int argc, char **argv)
                 run_ask(fd, cmd.c_str() + 4, false, true, false, &vms);
             } else if (cmd.rfind("FOLLOW ", 0) == 0) {
                 run_ask(fd, cmd.c_str() + 7, true, false, true, nullptr);
-            } else if (cmd.rfind("AUDIO ", 0) == 0) {
+            } else if (cmd.rfind("JOINT ", 0) == 0) {
+                // joint vision+audio: "JOINT <melbytes> <question>\n" + mel payload; requires image loaded
                 if (!actx) { send_line(fd, "ERR no audio model"); continue; }
-                long nb = atol(cmd.c_str() + 6);
+                size_t sp = cmd.find(' ', 6);
+                if (sp == string::npos) { send_line(fd, "ERR usage"); continue; }
+                long nb = atol(cmd.substr(6, sp - 6).c_str());
+                string q = cmd.substr(sp + 1);
                 if (nb != (long)(AN * a_in_attr.dims[1] * 4)) { send_line(fd, "ERR bad mel size"); continue; }
                 if (!recv_exact(fd, a_in->virt_addr, nb)) break;
                 auto v0 = chrono::high_resolution_clock::now();
@@ -215,13 +219,65 @@ int main(int argc, char **argv)
                 memcpy(a_vec.data(), a_out->virt_addr, ATOK * EDIM * 4);
                 long long vms = ms_since(v0);
                 send_line(fd, "VTIME " + to_string(vms));
-                string q = "<audio>我说了什么？请直接回答。";
+                // vision: encode if dirty, else reuse cached embeddings
+                if (dirty) {
+                    if (kv_has_image) rkllm_clear_kv_cache(llmHandle, 1, nullptr, nullptr);
+                    memcpy(in_mem->virt_addr, pixels.data(), N * D * 4);
+                    auto vv0 = chrono::high_resolution_clock::now();
+                    rknn_run(rctx, NULL);
+                    memcpy(img_vec.data(), out_mem->virt_addr, NTOK * EDIM * 4);
+                    dirty = false;
+                    send_line(fd, "VTIME2 " + to_string(ms_since(vv0)));
+                }
+                string prompt = "<image>屏幕内容如图。<audio>" + q;
                 last_answer.clear(); sock_cb_ctx = 0;
                 RKLLMInput in; memset(&in, 0, sizeof(in));
                 RKLLMInferParam ip; memset(&ip, 0, sizeof(ip));
                 in.role = "user";
                 in.input_type = RKLLM_INPUT_MULTIMODAL;
-                in.multimodal_input.prompt = (char *)q.c_str();
+                in.multimodal_input.prompt = (char *)prompt.c_str();
+                in.multimodal_input.image.image_embed = img_vec.data();
+                in.multimodal_input.image.n_image_tokens = NTOK;
+                in.multimodal_input.image.n_image = 1;
+                in.multimodal_input.image.image_start = "<|vision_start|>";
+                in.multimodal_input.image.image_end = "<|vision_end|>";
+                in.multimodal_input.image.image_content = "<|image_pad|>";
+                in.multimodal_input.image.image_height = side;
+                in.multimodal_input.image.image_width = side;
+                in.multimodal_input.audio.audio_embed = a_vec.data();
+                in.multimodal_input.audio.n_audio_tokens = ATOK;
+                in.multimodal_input.audio.n_audio = 1;
+                in.multimodal_input.audio.audio_start = "<|audio_start|>";
+                in.multimodal_input.audio.audio_end = "<|audio_end|>";
+                in.multimodal_input.audio.audio_content = "<|audio_pad|>";
+                kv_has_image = (keep_history == 1);
+                ip.mode = RKLLM_INFER_GENERATE;
+                ip.keep_history = keep_history;
+                auto a0 = chrono::high_resolution_clock::now();
+                rkllm_run(llmHandle, &in, &ip, NULL);
+                sock_cb_ctx = 0;
+                send_line(fd, "ANS " + last_answer);
+                send_line(fd, "ATIME " + to_string(ms_since(a0)));
+            } else if (cmd.rfind("AUDIO ", 0) == 0) {
+                if (!actx) { send_line(fd, "ERR no audio model"); continue; }
+                // "AUDIO <melbytes> [question]\n" + payload; default question echoes speech
+                size_t sp = cmd.find(' ', 6);
+                long nb = atol(cmd.c_str() + 6);
+                string q = (sp == string::npos) ? "我说了什么？请直接回答。" : cmd.substr(sp + 1);
+                if (nb != (long)(AN * a_in_attr.dims[1] * 4)) { send_line(fd, "ERR bad mel size"); continue; }
+                if (!recv_exact(fd, a_in->virt_addr, nb)) break;
+                auto v0 = chrono::high_resolution_clock::now();
+                rknn_run(actx, NULL);
+                memcpy(a_vec.data(), a_out->virt_addr, ATOK * EDIM * 4);
+                long long vms = ms_since(v0);
+                send_line(fd, "VTIME " + to_string(vms));
+                string prompt = "<audio>" + q;
+                last_answer.clear(); sock_cb_ctx = 0;
+                RKLLMInput in; memset(&in, 0, sizeof(in));
+                RKLLMInferParam ip; memset(&ip, 0, sizeof(ip));
+                in.role = "user";
+                in.input_type = RKLLM_INPUT_MULTIMODAL;
+                in.multimodal_input.prompt = (char *)prompt.c_str();
                 in.multimodal_input.audio.audio_embed = a_vec.data();
                 in.multimodal_input.audio.n_audio_tokens = ATOK;
                 in.multimodal_input.audio.n_audio = 1;
