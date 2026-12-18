@@ -1,13 +1,15 @@
-"""P1-B: convert edgein vision ONNX -> RKNN (rk3588, fp16) + simulator numerical check.
+﻿"""P1-B: convert edgein vision ONNX -> RKNN (rk3588, fp16) + simulator numerical check.
 
 Run in rknn232-venv WSL: /opt/rknn232-venv/bin/python3 convert_vision_rknn.py
 """
 import numpy as np
+import os
 from rknn.api import RKNN
 
-ONNX = "/opt/models/vision-onnx/edgein_vision_384.onnx"
-OUT = "/opt/models/vision-onnx/edgein_vision_384_rk3588.rknn"
-N, D = 576, 1536
+VSIZE = int(os.environ.get("VSIZE", "384"))
+ONNX = f"/opt/models/vision-onnx/edgein_vision_{VSIZE}.onnx"
+OUT = f"/opt/models/vision-onnx/edgein_vision_{VSIZE}_rk3588.rknn"
+N, D = (VSIZE // 16) ** 2, 1536
 
 rng = np.random.default_rng(7)
 probe = rng.standard_normal((N, D)).astype(np.float32) * 0.5
@@ -39,3 +41,4 @@ diff = float(np.abs(sim - ref).max())
 print(f"RKNN sim vs ONNX: shape {sim.shape} cosine={cos:.6f} maxdiff={diff:.6f}", flush=True)
 rknn.release()
 print("DONE", flush=True)
+

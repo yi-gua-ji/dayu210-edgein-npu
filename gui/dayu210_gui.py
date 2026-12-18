@@ -11,18 +11,21 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, scrolledtext, ttk
 
-WSL_SCRIPTS = r"C:\Users\18356\Documents\Codex\2026-12-16\new-chat-2\work"
+from vision_input import Image, prepare
+from PIL import ImageTk, ImageOps
 HDC = r"D:\tools\hdc\toolchains\hdc.exe"
 MEL_TEST = r"D:\BME\EdgeIN\PC\rkllm-pkg\board\mel_voice0.bin"
-IMG_SIZE = "256"
+
 
 app = tk.Tk()
 app.title("DAYU210 NPU 助手 — 看屏问答 / 语音理解")
-app.geometry("780x600")
+app.geometry("1080x620")
 
-state = {"sock": None, "lock": threading.Lock()}
+state = {"loaded":False, "asked":False, "sock": None, "lock": threading.Lock()}
 
-log_box = scrolledtext.ScrolledText(app, height=22, width=96, font=("Consolas", 10))
+preview = tk.Label(app, text="板端输入预览")
+preview.pack(side=tk.RIGHT, padx=8)
+log_box = scrolledtext.ScrolledText(app, height=22, width=85, font=("Consolas", 10))
 log_box.pack(padx=8, pady=6)
 log_box.tag_config("me", foreground="#2050a0")
 log_box.tag_config("bot", foreground="#a03b20")
@@ -59,6 +62,10 @@ def recv_n(sock, n):
 
 
 def board_connect():
+    old = state.pop("sock", None)
+    if old:
+        old.close()
+    state.update(loaded=False, asked=False)
     try:
         subprocess.run([HDC, "fport", "rm", "tcp:9000", "tcp:9000"],
                        capture_output=True, timeout=10)
@@ -69,7 +76,12 @@ def board_connect():
     log("fport: " + (r.stdout or r.stderr).strip(), "sys")
     sock = socket.create_connection(("127.0.0.1", 9000), timeout=30)
     hello = recv_line(sock)
-    state["sock"] = sock
+    parts = hello.split()
+    if not hello.startswith("READY") or len(parts) < 4:
+        sock.close()
+        raise RuntimeError("板端规格异常 " + hello)
+    state.update(sock=sock, loaded=False, asked=False,
+                 npatch=int(parts[1]), ntok=int(parts[2]), side=int(parts[3]))
     log("板端就绪: " + hello, "sys")
 
 
@@ -84,6 +96,11 @@ def send_cmd(cmd, payload=None, expect_stream=True):
         result = {"vtime": None, "answer": "", "atime": None}
         while True:
             line = recv_line(sock)
+            if result["answer"] and not line.startswith("ATIME "):
+                result["answer"] += "\n" + line
+                continue
+            if line.startswith("ERR"):
+                raise RuntimeError(line)
             if line.startswith("VTIME "):
                 result["vtime"] = line.split()[1]
             elif line.startswith("ANS "):
@@ -100,21 +117,17 @@ def send_cmd(cmd, payload=None, expect_stream=True):
 
 
 def run_async(fn):
-    threading.Thread(target=fn, daemon=True).start()
-
-
-def wsl_prep(script, args):
-    r = subprocess.run(
-        ["wsl", "-d", "RunHe", "--", "bash", "-c",
-         f"source /opt/edgein-int8/env.sh && python3 /mnt/c/Users/18356/Documents/Codex/2026-12-16/new-chat-2/work/{script} {args}"],
-        capture_output=True, text=True, timeout=120)
-    out = (r.stdout or "") + (r.stderr or "")
-    if r.returncode != 0 or "OK " not in out:
-        raise RuntimeError("预处理失败: " + out[-500:])
-    for line in out.splitlines():
-        if line.startswith("OK "):
-            return line
-    return out
+    def worker():
+        try:
+            fn()
+        finally:
+            app.after(0, enable)
+    def enable():
+        for b in bar.winfo_children():
+            b.config(state="normal")
+    for b in bar.winfo_children():
+        b.config(state="disabled")
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def do_connect():
@@ -131,26 +144,86 @@ def do_load_image():
         filetypes=[("图片", "*.jpg *.jpeg *.png *.bmp"), ("所有文件", "*.*")])
     if not path:
         return
+    upload(path)
+
+
+def upload(path, box=None):
+    preview.config(image="", text="加载中…")
 
     def _t():
         try:
-            log("预处理图片(WSL)…", "sys")
-            info = wsl_prep("prep_image.py", f'"{path}" "{WSL_SCRIPTS}\\frame.bin" {IMG_SIZE}')
-            log(info, "sys")
-            data = open(WSL_SCRIPTS + "\\frame.bin", "rb").read()
+            state.update(loaded=False, asked=False)
+            with Image.open(path) as img:
+                original = ImageOps.exif_transpose(img)
+                frame, data = prepare(original.crop(box) if box else original, state["side"])
+            expected = state["npatch"] * 1536 * 4
+            if len(data) != expected:
+                raise ValueError(f"图像数据长度错误 {len(data)} != {expected}")
             res = send_cmd(f"LOAD {len(data)}", data, expect_stream=False)
-            log(res["answer"], "sys")
-            log("画面已加载，可直接【提问】", "sys")
+            if res["answer"] != "OK loaded":
+                raise RuntimeError(res["answer"])
+            state.update(loaded=True, path=path)
+            def show():
+                preview.image = ImageTk.PhotoImage(frame)
+                preview.configure(image=preview.image, text="")
+            app.after(0, show)
+            log("板端已接收 " + os.path.basename(path) + "，请点击③提问", "sys")
         except Exception as e:
+            app.after(0, lambda: preview.config(text="未加载图片"))
             log("加载失败: " + str(e), "bot")
     run_async(_t)
+
+
+def select_area():
+    path = state.get("path")
+    if not path:
+        log("请先加载图片")
+        return
+    win = tk.Toplevel(app)
+    win.title("拖动框选后松开，即可重新加载局部。Esc 取消")
+    try:
+        with Image.open(path) as source:
+            img = ImageOps.exif_transpose(source).convert("RGB")
+    except Exception as exc:
+        win.destroy()
+        log(str(exc))
+        return
+    w,h = img.size
+    img.thumbnail((int(app.winfo_screenwidth()*.85),int(app.winfo_screenheight()*.8)))
+    canvas = tk.Canvas(win,width=img.width,height=img.height,highlightthickness=0,cursor="crosshair")
+    canvas.pack()
+    canvas.photo = ImageTk.PhotoImage(img)
+    canvas.create_image(0,0,image=canvas.photo,anchor="nw")
+    rect = canvas.create_rectangle(0,0,0,0,outline="#00bfff",width=2)
+    def begin(e):
+        canvas.origin = (e.x,e.y)
+        canvas.coords(rect,e.x,e.y,e.x,e.y)
+    def drag(e):
+        x,y = canvas.origin
+        canvas.coords(rect,x,y,max(0,min(img.width,e.x)),max(0,min(img.height,e.y)))
+    def end(e):
+        drag(e)
+        x,y,u,v = canvas.coords(rect)
+        if abs(x-u)<4 or abs(y-v)<4:
+            return
+        win.destroy()
+        upload(path,(round(min(x,u)*w/img.width),round(min(y,v)*h/img.height),
+                     round(max(x,u)*w/img.width),round(max(y,v)*h/img.height)))
+    canvas.bind("<Button-1>",begin)
+    canvas.bind("<B1-Motion>",drag)
+    canvas.bind("<ButtonRelease-1>",end)
+    win.bind("<Escape>",lambda e: win.destroy())
+    win.grab_set()
 
 
 def ask_common(prefix, q, tag):
     def _t():
         try:
+            if not state["loaded"] or (prefix == "FOLLOW" and not state["asked"]):
+                raise RuntimeError("请先选图并用③提问，再使用④追问")
             log("我: " + q, "me")
             res = send_cmd(prefix + " " + q)
+            state["asked"] = True
             if res.get("vtime"):
                 log("视觉编码 " + res["vtime"] + " ms", "time")
             log("板: " + res["answer"], "bot")
@@ -173,6 +246,7 @@ def do_follow():
 def do_audio():
     def _t():
         try:
+            state.update(loaded=False, asked=False)
             data = open(MEL_TEST, "rb").read()
             log("语音测试：发送 10s 语音特征（内容：中国的首都是哪里？）", "me")
             res = send_cmd(f"AUDIO {len(data)}", data)
@@ -188,6 +262,7 @@ def do_audio():
 def do_clear():
     def _t():
         try:
+            state.update(loaded=False, asked=False)
             res = send_cmd("CLEAR", expect_stream=False)
             log("上下文已清空", "sys")
         except Exception as e:
@@ -198,15 +273,16 @@ def do_clear():
 bar = tk.Frame(app); bar.pack(pady=2)
 tk.Button(bar, text="① 连接板端", width=12, command=do_connect).pack(side=tk.LEFT, padx=3)
 tk.Button(bar, text="② 选择图片加载", width=14, command=do_load_image).pack(side=tk.LEFT, padx=3)
+tk.Button(bar, text="框选局部", command=select_area).pack(side=tk.LEFT)
 tk.Button(bar, text="③ 提问(带图)", width=12, command=do_ask).pack(side=tk.LEFT, padx=3)
 tk.Button(bar, text="④ 追问(纯文本)", width=13, command=do_follow).pack(side=tk.LEFT, padx=3)
 tk.Button(bar, text="⑤ 语音测试", width=11, command=do_audio).pack(side=tk.LEFT, padx=3)
 tk.Button(bar, text="清空上下文", width=10, command=do_clear).pack(side=tk.LEFT, padx=3)
 
 entry = tk.Entry(app, font=("Microsoft YaHei", 12)); entry.pack(fill=tk.X, padx=8, pady=4)
-entry.insert(0, "现在画面中是什么颜色？只说颜色。")
+entry.insert(0, "请简短描述图片中的主要内容。")
 
-hint = ("流程：①连接 → ②选图片（约10s预处理） → ③提问 → 之后用④追问（0.7s）；\n"
+hint = ("流程：①连接 → ②选图（小字可框选局部） → ③提问 → 之后用④追问（0.7s）；\n"
         "换新图片后直接③会自动重建上下文；⑤用固定语音（中国的首都是哪里？）测试语音理解。")
 tk.Label(app, text=hint, fg="#666", justify=tk.LEFT).pack(padx=8, anchor="w")
 
