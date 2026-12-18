@@ -95,17 +95,28 @@ def recv_n(sock, n):
     return data
 
 
+def hdc_args(*cmd):
+    """hdc 多设备时必须 -t 指定 DAYU210（序列号 c4010b5457 开头）"""
+    try:
+        r = subprocess.run([HDC, "list", "targets"], capture_output=True, text=True, timeout=10)
+        serial = next((x.strip() for x in (r.stdout or "").splitlines()
+                       if x.strip().startswith("c4010b5457")), None)
+    except Exception:
+        serial = None
+    return [HDC, "-t", serial] + list(cmd) if serial else [HDC] + list(cmd)
+
+
 def board_connect():
     old = state.pop("sock", None)
     if old:
         old.close()
     state.update(loaded=False, asked=False)
     try:
-        subprocess.run([HDC, "fport", "rm", "tcp:9000", "tcp:9000"],
+        subprocess.run(hdc_args("fport", "rm", "tcp:9000", "tcp:9000"),
                        capture_output=True, timeout=10)
     except Exception:
         pass
-    r = subprocess.run([HDC, "fport", "tcp:9000", "tcp:9000"],
+    r = subprocess.run(hdc_args("fport", "tcp:9000", "tcp:9000"),
                        capture_output=True, text=True, timeout=10)
     log("fport: " + (r.stdout or r.stderr).strip(), "sys")
     sock = socket.create_connection(("127.0.0.1", 9000), timeout=30)
