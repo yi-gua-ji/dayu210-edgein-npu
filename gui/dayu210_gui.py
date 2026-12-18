@@ -4,24 +4,58 @@
 用法：python dayu210_gui.py
 """
 import os
+import queue
 import socket
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, scrolledtext, ttk
+
+import win32com.client
 
 from vision_input import Image, prepare
 from PIL import ImageTk, ImageOps
 HDC = r"D:\tools\hdc\toolchains\hdc.exe"
 MEL_TEST = r"D:\BME\EdgeIN\PC\rkllm-pkg\board\mel_voice0.bin"
 
+# ---- PC TTS (Windows SAPI, offline, Huihui zh-CN) ----
+tts_q = queue.Queue()
+
+
+def tts_loop():
+    speaker = win32com.client.Dispatch("SAPI.SpVoice")
+    try:
+        speaker.Voice = speaker.GetVoices("Language=804").Item(0)
+    except Exception:
+        pass
+    speaker.Rate = 1
+    while True:
+        text = tts_q.get()
+        try:
+            speaker.Speak(text, 3)  # async + purge: new answer interrupts current speech
+            while speaker.Status.RunningState == 2:  # SRIsSpeaking
+                time.sleep(0.1)
+        except Exception:
+            pass
+
+
+threading.Thread(target=tts_loop, daemon=True).start()
+
+
+def speak(text):
+    if state.get("tts_on") and text:
+        clean = text.replace("板端输入预览", "").strip()
+        if clean:
+            tts_q.put(clean)
+
 
 app = tk.Tk()
 app.title("DAYU210 NPU 助手 — 看屏问答 / 语音理解")
 app.geometry("1080x620")
 
-state = {"loaded":False, "asked":False, "sock": None, "lock": threading.Lock()}
+state = {"loaded":False, "asked":False, "sock": None, "lock": threading.Lock(), "tts_on": True}
 
 preview = tk.Label(app, text="板端输入预览")
 preview.pack(side=tk.RIGHT, padx=8)
@@ -228,6 +262,7 @@ def ask_common(prefix, q, tag):
                 log("视觉编码 " + res["vtime"] + " ms", "time")
             log("板: " + res["answer"], "bot")
             log("回答耗时 " + (res.get("atime") or "?") + " ms", "time")
+            speak(res["answer"])
         except Exception as e:
             log("出错: " + str(e), "bot")
     run_async(_t)
@@ -254,6 +289,7 @@ def do_audio():
                 log("语音编码 " + res["vtime"] + " ms", "time")
             log("板: " + res["answer"], "bot")
             log("回答耗时 " + (res.get("atime") or "?") + " ms", "time")
+            speak(res["answer"])
         except Exception as e:
             log("出错: " + str(e), "bot")
     run_async(_t)
@@ -270,6 +306,13 @@ def do_clear():
     run_async(_t)
 
 
+def do_tts_toggle():
+    state["tts_on"] = not state["tts_on"]
+    tts_btn.config(text="🔊 朗读：开" if state["tts_on"] else "🔇 朗读：关")
+    if not state["tts_on"]:
+        tts_q.put("")  # purge: empty text cancels current speech
+
+
 bar = tk.Frame(app); bar.pack(pady=2)
 tk.Button(bar, text="① 连接板端", width=12, command=do_connect).pack(side=tk.LEFT, padx=3)
 tk.Button(bar, text="② 选择图片加载", width=14, command=do_load_image).pack(side=tk.LEFT, padx=3)
@@ -278,6 +321,8 @@ tk.Button(bar, text="③ 提问(带图)", width=12, command=do_ask).pack(side=tk
 tk.Button(bar, text="④ 追问(纯文本)", width=13, command=do_follow).pack(side=tk.LEFT, padx=3)
 tk.Button(bar, text="⑤ 语音测试", width=11, command=do_audio).pack(side=tk.LEFT, padx=3)
 tk.Button(bar, text="清空上下文", width=10, command=do_clear).pack(side=tk.LEFT, padx=3)
+tts_btn = tk.Button(bar, text="🔊 朗读：开", width=11, command=do_tts_toggle)
+tts_btn.pack(side=tk.LEFT, padx=3)
 
 entry = tk.Entry(app, font=("Microsoft YaHei", 12)); entry.pack(fill=tk.X, padx=8, pady=4)
 entry.insert(0, "请简短描述图片中的主要内容。")
