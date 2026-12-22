@@ -103,6 +103,12 @@ docs/
 
 ## 四、复现步骤
 
+### 0. 快速开始（推荐：直接下载预转换模型）
+
+无需跑转换链，[Releases · v0.1-npu-models](https://github.com/yi-gua-ji/dayu210-edgein-npu/releases/tag/v0.1-npu-models)
+提供全部预转换产物：视觉三档 rknn、音频 10s/4s rknn、Thinker model.rkllm（分两卷，`copy /b` 合并）、
+板端运行库与服务二进制（runtime.zip）。部署与启动命令见 Release 说明。
+
 ### 1. 转换环境（在任意 Linux x86 服务器；推荐 RTX 4090 级 GPU）
 
 ```
