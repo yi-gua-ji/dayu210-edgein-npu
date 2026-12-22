@@ -34,7 +34,7 @@
 |---|---|---|
 | P0 短音频窗口推广（2s 档） | 音频 prefill 0.4s | 4s 档已上线，2s 一条命令可转 |
 | P0 KV 复用多轮语义回归测试 | 消除长对话上下文漂移 | 已观测到个别回答偏离 |
-| P0 GQA 展开优化 | 减少 Attention KV 搬运 4× | 导出期为兼容 ONNX 展开了 GQA，待保留原生结构 |
+| ~~P0 GQA 展开优化~~ | — | **已核查取消**：视觉塔原生即标准 MHA（Q/K/V 各 16 头，QKV 权重 [3072,1024] 原始即如此），不存在 GQA 展开；详见 docs/gqa-analysis.md |
 | P1 视觉混合量化（INT8 matmul + FP16 敏感层） | 编码 3.1s → 1.8~2.2s | 全 INT8 已证实不可用（cosine 0.24-0.38） |
 | P1 流式分句朗读 | 长回答感知延迟减半 | 板端已流式回调，PC 端按句喂 TTS 即可 |
 | P1 PC 屏幕流输入 | 免手动选图 | 采集 + 变化检测 + 自动 LOAD/JOINT |
@@ -176,9 +176,10 @@ deploy/start_all.ps1   # 或双击 启动助手界面.bat
   自研/MNN 引擎"的分水岭。
 - **RKLLM prefill 吞吐固定**（~70 tok/s，实测 NPU 算力利用率约 5%）：减少 prefill
   token 数（KV 复用 / 短窗口 / 低档位）比换硬件更有效。
-- 导出坑：torch 2.6+ ONNX 符号器不支持 SDPA `enable_gqa`（导出期 monkeypatch 展开，
-  代价是 KV 搬运 ×4，见性能分析）；音频分块 `pad_sequence` 不可 trace（元数据常量化）；
-  processor 返回的 mel 帧数 = 有效帧 + 3（center padding）。
+- 导出坑：torch 2.6+ ONNX 符号器不支持 SDPA `enable_gqa`，导出脚本留有 monkeypatch 兼容路径；
+  但经原始权重核查，视觉塔原生即标准 MHA（Q/K/V 各 16 头），该补丁在视觉模型上未触发，
+  不存在 KV 展开开销（详见 docs/gqa-analysis.md）；音频分块 `pad_sequence` 不可 trace
+  （元数据常量化）；processor 返回的 mel 帧数 = 有效帧 + 3（center padding）。
 - 板端坑：多设备 hdc 必须 `-t <序列号>`；板服务重启必须先杀旧进程（否则 rknn_init
   因内存不足失败）；hdc shell 后台进程必须 `</dev/null`。
 
