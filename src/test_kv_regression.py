@@ -10,6 +10,7 @@ Exit code 0 = all checks passed.
 """
 import socket
 import sys
+from pathlib import Path
 
 HOST, PORT = "127.0.0.1", 9000
 PX = r"D:\BME\EdgeIN\PC\rkllm-pkg\board\pixels_red_512.bin"
@@ -17,6 +18,7 @@ MEL = r"D:\BME\EdgeIN\PC\rkllm-pkg\board\mel_voice0.bin"  # 4s window, 403 frame
 
 
 def request(cmd, payload=None, timeout=180):
+    print("START", cmd, flush=True)
     s = socket.create_connection((HOST, PORT), timeout=15)
     s.settimeout(timeout)
     out = []
@@ -38,6 +40,10 @@ def request(cmd, payload=None, timeout=180):
     while True:
         line = rl()
         out.append(line)
+        print(line, flush=True)
+        if line.startswith("ERR"):
+            s.close()
+            raise RuntimeError(line)
         if line.startswith("ANS "):
             ans = line[4:].strip()
         if line.startswith(("ATIME ", "ERR ", "OK ")):
@@ -49,7 +55,13 @@ def request(cmd, payload=None, timeout=180):
 def check(name, ans, keywords, lines, forbid=("屏幕内容如图",)):
     hit = [k for k in keywords if k in ans]
     bad = [f for f in forbid if f in ans]
-    ok = bool(hit) and not bad
+    if name.startswith("T5"):
+        ok = bool(hit) and not bad and "红色" not in ans
+    else:
+        vision = "红色" in ans
+        audio = "首都" in ans or "北京" in ans
+        print("visual_keyword=", vision, "audio_keyword=", audio, flush=True)
+        ok = vision and audio and not bad
     perf = next((l for l in lines if l.startswith("PERF ")), "")
     results.append((name, ok, ans, perf))
     print(("PASS" if ok else "FAIL"), "|", name, "|", ans, "|", perf, flush=True)
@@ -59,6 +71,14 @@ def check(name, ans, keywords, lines, forbid=("屏幕内容如图",)):
 results = []
 px = open(PX, "rb").read()
 mel = open(MEL, "rb").read()
+
+if len(mel) != 128*403*4:
+    raise ValueError("audio4 expects 128 x 403 float32 values")
+ref = Path(MEL).with_name("mel_voice0_10s.bin")
+if ref.exists():
+    # mel_pc.py writes m.T, i.e. contiguous frames of 128 channels.
+    if mel[:343*128*4] != ref.read_bytes()[:343*128*4]:
+        raise ValueError("voice0 valid frames differ from 10s reference")
 
 # T0: clear state
 request("CLEAR")
@@ -83,7 +103,7 @@ check("T4 重建视觉后联合推理", ans, ["红色", "北京"], lines)
 
 # T5: CLEAR isolation
 request("CLEAR")
-ans, lines, _ = request("ASK 屏幕是什么颜色？")
+ans, lines, _ = request("FOLLOW 屏幕是什么颜色？如果没有图像请说不知道。")
 check("T5 CLEAR 后无残留上下文", ans, ["不知道", "没有", "无法", "看不到", "未"], lines)
 
 passed = sum(1 for _, ok, _, _ in results if ok)
