@@ -259,7 +259,7 @@ int main(int argc, char **argv)
                     send_line(fd, "VTIME2 " + to_string(ms_since(vv0)));
                     log_nn_perf(rctx, "vision");
                 }
-                string prompt = include_image ? ("<image>屏幕内容如图。<audio>" + q) : ("<audio>" + q);
+                string prompt = include_image ? ("<image><audio>" + q) : ("<audio>" + q);
                 last_answer.clear(); sock_cb_ctx = 0;
                 RKLLMInput in; memset(&in, 0, sizeof(in));
                 RKLLMInferParam ip; memset(&ip, 0, sizeof(ip));
