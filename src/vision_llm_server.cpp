@@ -353,6 +353,44 @@ int main(int argc, char **argv)
                 clear_kv_once("CLEAR");
                 kv_has_image = false; dirty = true;
                 send_line(fd, "OK cleared");
+            } else if (cmd == "PREFILL") {
+                // Warm up visual KV before the user speaks: encode the dirty image
+                // and run a 1-token prefill so a later question only appends its tokens.
+                if (dirty || !kv_has_image) {
+                    clear_kv_once("PREFILL");
+                    memcpy(in_mem->virt_addr, pixels.data(), N * D * 4);
+                    auto v0 = chrono::high_resolution_clock::now();
+                    rknn_run(rctx, NULL);
+                    usleep(100000);
+                    memcpy(img_vec.data(), out_mem->virt_addr, NTOK * EDIM * 4);
+                    dirty = false;
+                    send_line(fd, "VTIME " + to_string(ms_since(v0)));
+                    string prompt = "<image>。";
+                    last_answer.clear(); sock_cb_ctx = 0;
+                    RKLLMInput in; memset(&in, 0, sizeof(in));
+                    RKLLMInferParam ip; memset(&ip, 0, sizeof(ip));
+                    in.role = "user";
+                    in.input_type = RKLLM_INPUT_MULTIMODAL;
+                    in.multimodal_input.prompt = (char *)prompt.c_str();
+                    in.multimodal_input.image.image_embed = img_vec.data();
+                    in.multimodal_input.image.n_image_tokens = NTOK;
+                    in.multimodal_input.image.n_image = 1;
+                    in.multimodal_input.image.image_start = "<|vision_start|>";
+                    in.multimodal_input.image.image_end = "<|vision_end|>";
+                    in.multimodal_input.image.image_content = "<|image_pad|>";
+                    in.multimodal_input.image.image_height = side;
+                    in.multimodal_input.image.image_width = side;
+                    ip.mode = RKLLM_INFER_GENERATE;
+                    ip.keep_history = keep_history;
+                    ip.max_new_tokens = 1;
+                    auto a0 = chrono::high_resolution_clock::now();
+                    rkllm_run(llmHandle, &in, &ip, NULL);
+                    kv_cleared = false;
+                    kv_has_image = (keep_history == 1);
+                    send_line(fd, "OK prefill " + to_string(ms_since(a0)));
+                } else {
+                    send_line(fd, "OK cached");
+                }
             } else if (cmd == "BYE") {
                 break;
             } else {

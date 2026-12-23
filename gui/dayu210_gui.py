@@ -20,6 +20,7 @@ import win32com.client
 from vision_input import Image, prepare
 from PIL import ImageTk, ImageOps
 import mel_pc
+from screen_stream import ScreenWatcher
 
 HDC = r"D:\tools\hdc\toolchains\hdc.exe"
 MEL_TEST = r"D:\BME\EdgeIN\PC\rkllm-pkg\board\mel_voice0.bin"
@@ -465,6 +466,63 @@ def mic_release():
     run_async(_t)
 
 
+# ---- P1-2: continuous screen stream ----
+stream_state = {"on": False, "busy": False, "watcher": ScreenWatcher(), "prefill": True}
+
+
+def stream_upload():
+    """Load the changed screen and optionally warm up visual KV before the user speaks."""
+    if stream_state["busy"] or state.get("sock") is None:
+        return
+    stream_state["busy"] = True
+    try:
+        img = stream_state["watcher"].capture_full()
+        frame, data = prepare(img, state["side"])
+        expected = state["npatch"] * 1536 * 4
+        if len(data) != expected:
+            raise ValueError(f"图像数据长度错误 {len(data)} != {expected}")
+        res = send_cmd(f"LOAD {len(data)}", data, expect_stream=False)
+        if res["answer"] != "OK loaded":
+            raise RuntimeError(res["answer"])
+        state.update(loaded=True, path="<screen>")
+        pre = ""
+        if stream_state["prefill"]:
+            pr = send_cmd("PREFILL", expect_stream=False)
+            pre = " + " + pr["answer"]
+        def show():
+            preview.image = ImageTk.PhotoImage(frame)
+            preview.configure(image=preview.image, text="")
+        app.after(0, show)
+        log("屏幕流自动更新" + pre, "sys")
+    except Exception as e:
+        log("屏幕流出错: " + str(e), "bot")
+    finally:
+        stream_state["busy"] = False
+
+
+def stream_loop():
+    while True:
+        time.sleep(1.0)
+        if not stream_state["on"]:
+            continue
+        try:
+            if stream_state["watcher"].changed(time.time()):
+                stream_upload()
+        except Exception as e:
+            log("屏幕流采集异常: " + str(e), "bot")
+
+
+def do_stream_toggle():
+    stream_state["on"] = not stream_state["on"]
+    stream_btn.config(text="📺 屏幕流：开" if stream_state["on"] else "📺 屏幕流：关",
+                      bg="#d0f0d0" if stream_state["on"] else stream_btn.default_bg)
+    if stream_state["on"]:
+        stream_state["watcher"].prev = None  # baseline on current screen
+        log("屏幕流已开启（画面变化自动 LOAD + 预热视觉 KV，不叠加 CLEAR）", "sys")
+    else:
+        log("屏幕流已关闭", "sys")
+
+
 bar = tk.Frame(app); bar.pack(pady=2)
 tk.Button(bar, text="① 连接板端", width=12, command=do_connect).pack(side=tk.LEFT, padx=3)
 tk.Button(bar, text="② 选择图片加载", width=14, command=do_load_image).pack(side=tk.LEFT, padx=3)
@@ -481,6 +539,10 @@ mic_btn.pack(side=tk.LEFT, padx=3)
 mic_btn.bind("<ButtonPress-1>", lambda e: mic_press())
 mic_btn.bind("<ButtonRelease-1>", lambda e: mic_release())
 app.after(500, mic_auto_check)
+stream_btn = tk.Button(bar, text="📺 屏幕流：关", width=12, command=do_stream_toggle)
+stream_btn.default_bg = stream_btn.cget("bg")
+stream_btn.pack(side=tk.LEFT, padx=3)
+threading.Thread(target=stream_loop, daemon=True).start()
 
 entry = tk.Entry(app, font=("Microsoft YaHei", 12)); entry.pack(fill=tk.X, padx=8, pady=4)
 entry.insert(0, "请简短描述图片中的主要内容。")
