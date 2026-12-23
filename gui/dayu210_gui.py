@@ -21,6 +21,7 @@ from vision_input import Image, prepare
 from PIL import ImageTk, ImageOps
 import mel_pc
 from screen_stream import ScreenWatcher
+from vad_listener import EnergyVAD, FRAME_N, SR
 
 HDC = r"D:\tools\hdc\toolchains\hdc.exe"
 MEL_TEST = r"D:\BME\EdgeIN\PC\rkllm-pkg\board\mel_voice0.bin"
@@ -29,6 +30,7 @@ mel_pc.load_filters(MEL_FB)
 
 # ---- PC TTS (Windows SAPI, offline, Huihui zh-CN) ----
 tts_q = queue.Queue()
+vad_state = {"on": False, "vad": None, "stream": None, "busy": False}
 
 
 def tts_loop():
@@ -45,12 +47,21 @@ def tts_loop():
                 text, purge = item
                 # SVSFlagsAsync=1, SVSFPurgeBeforeSpeak=2.
                 # First sentence of a new answer purges; follow-up sentences queue.
+                if vad_state["vad"]:
+                    vad_state["vad"].set_tts_active(True)  # gate mic: no AEC yet
                 speaker.Speak(text, 3 if purge else 1)
+                while speaker.Status.RunningState == 2:  # SRIsSpeaking
+                    time.sleep(0.1)
+                if vad_state["vad"]:
+                    vad_state["vad"].set_tts_active(False)
             else:
                 # empty string = cancel current speech (TTS toggle off)
                 speaker.Speak("", 3)
+                if vad_state["vad"]:
+                    vad_state["vad"].set_tts_active(False)
         except Exception:
-            pass
+            if vad_state["vad"]:
+                vad_state["vad"].set_tts_active(False)
 
 
 threading.Thread(target=tts_loop, daemon=True).start()
@@ -404,6 +415,7 @@ mic_state = {"stream": None, "frames": []}
 def mic_press():
     if mic_state["stream"]:
         return
+    tts_q.put("")  # interrupt current speech when user starts push-to-talk
     mic_state["frames"] = []
 
     def cb(indata, frames, t, status):
@@ -424,15 +436,9 @@ def mic_auto_check():
         app.after(500, mic_auto_check)
 
 
-def mic_release():
-    st = mic_state.get("stream")
-    if not st:
-        return
-    mic_state["stream"] = None
-    st.stop(); st.close()
-    mic_btn.config(text="🎤 按住说话", bg=mic_btn.default_bg)
-    wav = np.concatenate(mic_state["frames"])[:, 0] if mic_state["frames"] else np.zeros(0, np.float32)
-    dur = len(wav) / 16000.0
+def submit_voice(wav, via_async=True):
+    """Send a recorded utterance to the board (shared by push-to-talk and VAD)."""
+    dur = len(wav) / SR
     if dur < 0.4:
         log("录音太短（%.1f 秒），已忽略" % dur, "bot")
         return
@@ -443,7 +449,7 @@ def mic_release():
             state.update(loaded=False, asked=False)
             binp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mic_mel.bin")
             frames = state.get("audio", {}).get("mel_frames", 1003)
-            shape = mel_pc.wav_to_board_bin(wav, binp, target_frames=frames)
+            mel_pc.wav_to_board_bin(wav, binp, target_frames=frames)
             data = open(binp, "rb").read()
             # 有画面且已预填充（或待预填充）→ 走联合推理；无画面 → 纯语音
             if state.get("loaded"):
@@ -463,7 +469,21 @@ def mic_release():
                 speak(res["answer"])
         except Exception as e:
             log("出错: " + str(e), "bot")
-    run_async(_t)
+    if via_async:
+        run_async(_t)
+    else:
+        _t()
+
+
+def mic_release():
+    st = mic_state.get("stream")
+    if not st:
+        return
+    mic_state["stream"] = None
+    st.stop(); st.close()
+    mic_btn.config(text="🎤 按住说话", bg=mic_btn.default_bg)
+    wav = np.concatenate(mic_state["frames"])[:, 0] if mic_state["frames"] else np.zeros(0, np.float32)
+    submit_voice(wav, via_async=True)
 
 
 # ---- P1-2: continuous screen stream ----
@@ -523,6 +543,52 @@ def do_stream_toggle():
         log("屏幕流已关闭", "sys")
 
 
+# ---- P1-3: hands-free VAD listening (TTS-gated, no AEC yet) ----
+def vad_loop():
+    q = queue.Queue()
+
+    def cb(indata, frames, t, status):
+        if vad_state["on"]:
+            q.put(indata.copy())
+
+    vad = EnergyVAD()
+    vad_state["vad"] = vad
+    while True:
+        if not vad_state["on"]:
+            time.sleep(0.2)
+            continue
+        vad.max_seconds = state.get("audio", {}).get("mel_frames", 1003) / 100.0
+        st = sd.InputStream(samplerate=SR, channels=1, dtype="float32",
+                            blocksize=FRAME_N, callback=cb)
+        st.start()
+        vad_state["stream"] = st
+        while vad_state["on"]:
+            try:
+                block = q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            utter = vad.feed(block)
+            if utter is not None and not vad_state["busy"]:
+                vad_state["busy"] = True
+                try:
+                    submit_voice(utter, via_async=False)
+                finally:
+                    vad_state["busy"] = False
+                    vad.set_tts_active(False)
+        st.stop(); st.close()
+        vad_state["stream"] = None
+
+
+def do_vad_toggle():
+    vad_state["on"] = not vad_state["on"]
+    vad_btn.config(text="🎧 免按键：开" if vad_state["on"] else "🎧 免按键：关",
+                   bg="#d0f0d0" if vad_state["on"] else vad_btn.default_bg)
+    if vad_state["on"]:
+        log("免按键监听已开启（开口即提问；朗读期间麦克风门控防自激）", "sys")
+    else:
+        log("免按键监听已关闭", "sys")
+
+
 bar = tk.Frame(app); bar.pack(pady=2)
 tk.Button(bar, text="① 连接板端", width=12, command=do_connect).pack(side=tk.LEFT, padx=3)
 tk.Button(bar, text="② 选择图片加载", width=14, command=do_load_image).pack(side=tk.LEFT, padx=3)
@@ -542,7 +608,11 @@ app.after(500, mic_auto_check)
 stream_btn = tk.Button(bar, text="📺 屏幕流：关", width=12, command=do_stream_toggle)
 stream_btn.default_bg = stream_btn.cget("bg")
 stream_btn.pack(side=tk.LEFT, padx=3)
+vad_btn = tk.Button(bar, text="🎧 免按键：关", width=12, command=do_vad_toggle)
+vad_btn.default_bg = vad_btn.cget("bg")
+vad_btn.pack(side=tk.LEFT, padx=3)
 threading.Thread(target=stream_loop, daemon=True).start()
+threading.Thread(target=vad_loop, daemon=True).start()
 
 entry = tk.Entry(app, font=("Microsoft YaHei", 12)); entry.pack(fill=tk.X, padx=8, pady=4)
 entry.insert(0, "请简短描述图片中的主要内容。")
