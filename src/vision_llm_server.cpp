@@ -205,7 +205,8 @@ int main(int argc, char **argv)
         int fd = accept(sfd, NULL, NULL);
         if (fd < 0) continue;
         printf("client connected\n"); fflush(stdout);
-        send_line(fd, "READY " + to_string(N) + " " + to_string(NTOK) + " " + to_string(side) + (actx ? " AUDIO" : ""));
+        send_line(fd, "READY " + to_string(N) + " " + to_string(NTOK) + " " + to_string(side)
+                        + (actx ? (" AUDIO " + to_string(AN) + " " + to_string(ATOK)) : ""));
         char cmdbuf[2048];
         while (true) {
             // read a line

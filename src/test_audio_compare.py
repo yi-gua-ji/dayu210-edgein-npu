@@ -11,11 +11,13 @@ The script detects the loaded window from the READY line and only runs the
 matching cases. PASS/FAIL is judged by hand from the answers (printed).
 """
 import socket
+import sys
 
 HOST, PORT = "127.0.0.1", 9000
+CASES = sys.argv[1:] if len(sys.argv) > 1 else ["audio", "joint"]
 PX = r"D:\BME\EdgeIN\PC\rkllm-pkg\board\pixels_red_512.bin"
-MEL4 = r"D:\BME\EdgeIN\PC\rkllm-pkg\board\mel_voice0.bin"       # 403 frames
-MEL10 = r"D:\BME\EdgeIN\PC\rkllm-pkg\board\mel_voice0_10s.bin"  # 1003 frames
+MEL4 = r"D:\BME\EdgeIN\PC\rkllm-pkg\board\mel_test_4s.bin"       # 403 frames (SAPI voice)
+MEL10 = r"D:\BME\EdgeIN\PC\rkllm-pkg\board\mel_test_10s.bin"     # 1003 frames (SAPI voice)
 
 
 def request(cmd, payload=None, timeout=180):
@@ -56,11 +58,13 @@ px = open(PX, "rb").read()
 print(f"window={frames} frames, mel={len(mel)} bytes", flush=True)
 
 # Case 1: AUDIO only (no image in context)
-request("CLEAR")
-ans, lines = request(f"AUDIO {len(mel)} 我说了什么？请直接回答。", mel)
-print("\n[1] AUDIO-only:", ans, "|", next((l for l in lines if l.startswith('PERF')), ""), flush=True)
+if "audio" in CASES:
+    request("CLEAR")
+    _, ans, lines = request(f"AUDIO {len(mel)} 我说了什么？请直接回答。", mel)
+    print("\n[1] AUDIO-only:", ans, "|", next((l for l in lines if l.startswith('PERF')), ""), flush=True)
 
 # Case 2: JOINT (image + audio together)
-request(f"LOAD {len(px)}", px)
-ans, lines = request(f"JOINT {len(mel)} 我说了什么？屏幕是什么颜色？请分别回答。", mel)
+if "joint" in CASES:
+    request(f"LOAD {len(px)}", px)
+    _, ans, lines = request(f"JOINT {len(mel)} 我说了什么？屏幕是什么颜色？请分别回答。", mel)
 print("\n[2] JOINT:", ans, "|", next((l for l in lines if l.startswith('PERF')), ""), flush=True)
