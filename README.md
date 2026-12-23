@@ -19,8 +19,9 @@
 | 视觉理解 256 / 384 / **512**×512 三档（fp16） | 512 档：1024 patch → 256 token，编码 3.05s |
 | 音频理解（fp16，窗口可选 10s/4s） | 编码 597ms；4s 窗口仅 52 token（10s 为 130） |
 | **图音联合推理（JOINT）** | 一条请求同时注入图像+语音，RKLLM 1.3.1 双模态 ✓ |
-| **视觉 KV 复用** | 画面不变时语音追问 prefill 280→157 token（省 ~2.7s）；纯文本追问 **0.7s** |
+| **视觉 KV 复用** | 同画面追问 prefill 336→80 token（省 3.4s）；纯文本追问 0.7s |
 | 画面变化自动重建 | LOAD 置 dirty → 重编码 + 重 prefill，无需手动清上下文 |
+| **图音联合 5 轮回归** | 修复 mel 布局后 5/5 通过（视觉/语音分别判定、CLEAR 隔离），详见 docs/kv-regression-result.txt |
 | **PC 端 TTS 朗读** | Windows SAPI 中文（Huihui）离线合成，新回答自动打断上一段 |
 | **PC 麦克风输入** | 按住说话 → PC 端 mel（与官方 RunningWhisper 逐位一致，cosine=1.0）→ 板端回答 → 朗读 |
 | 精确计时 | RKLLMResult.perf 分离 prefill/生成耗时与内存；RKNN 逐算子 perf 报告 |
@@ -32,15 +33,19 @@
 
 | 任务 | 预期收益 | 说明 |
 |---|---|---|
-| P0 短音频窗口推广（2s 档） | 音频 prefill 0.4s | 4s 档已上线，2s 一条命令可转 |
-| P0 KV 复用多轮语义回归测试 | 消除长对话上下文漂移 | 已观测到个别回答偏离 |
+| P0 NPU 死锁专项压测 | 连续运行稳定性 | 连续多轮 JOINT 曾触发 `failed to submit` → D 状态进程（仅断电恢复）；先缩小触发路径再加服务端串行化/SIGPIPE 防护，详见 docs/kv-regression-result.txt |
 | ~~P0 GQA 展开优化~~ | — | **已核查取消**：视觉塔原生即标准 MHA（Q/K/V 各 16 头，QKV 权重 [3072,1024] 原始即如此），不存在 GQA 展开；详见 docs/gqa-analysis.md |
-| P1 视觉混合量化（INT8 matmul + FP16 敏感层） | 编码 3.1s → 1.8~2.2s | 全 INT8 已证实不可用（cosine 0.24-0.38） |
-| P1 流式分句朗读 | 长回答感知延迟减半 | 板端已流式回调，PC 端按句喂 TTS 即可 |
-| P1 PC 屏幕流输入 | 免手动选图 | 采集 + 变化检测 + 自动 LOAD/JOINT |
-| P1 VAD 自动监听 + 语音打断 | 免按住说话，开口即打断 | Silero VAD / WebRTC VAD |
+| ~~P0 KV 复用多轮语义回归~~ | — | **已完成**：修复 mel 布局后 5/5 通过 |
+| P1 流式分句朗读 | 长回答感知延迟减半 | 板端已流式回调，PC 端按句喂 TTS；改动最小、收益直接，建议先做 |
+| P1 实时屏幕流输入 | 持续环境感知 + 提前视觉编码 | 采集 + 变化检测 + 自动 LOAD/JOINT；用户开口前已完成视觉 prefill，语音提问只需追加音频 token |
+| P1 VAD 自动监听 + 语音打断 | 免按住说话，开口即打断 | Silero/WebRTC VAD + AEC（避免 TTS 扬声器回授自激）；依赖 P0 稳定性 |
+| P2 视觉混合量化（INT8 matmul + FP16 敏感层） | 编码 3.1s → 1.8~2.2s | 全 INT8 已证实不可用（cosine 0.24-0.38）；收益大但需逐层精度验证 |
+| P2 2s 音频窗口 | 音频 prefill 再省 ~0.4s | 4s 纯音频回答已约 2.6s，边际收益低，暂缓 |
 | P2 视觉 Token 压缩 | prefill 线性下降 | 需精度验证（位置编码/OCR） |
-| P3 原生 Talker / 语义全双工 | 官方完整体验 | **被 RKLLM 隐藏层接口阻塞**（见结论），需自研/MNN 引擎，数周级 |
+| P3 自研推理引擎 / 原生 Talker | 长期突破原生全双工限制 | **被 RKLLM 隐藏层接口阻塞**（见结论），需 MNN RK3588 后端或自研执行层，数周级 |
+
+**路线依据**：当前纯音频回答已约 2.6s。结合流式朗读、提前视觉编码、KV 复用与语音打断，即使底层推理速度不变，端到端体验也能明显改善；先做交互体验（P1），再动模型量化与窗口（P2）。
+**P1 建议顺序**：流式分句朗读（纯 PC 侧改动）→ 实时屏幕流（提前视觉编码）→ VAD + 打断（需先解决 AEC 与 P0 稳定性）。
 
 **性能瓶颈已定位**（详见 [docs/performance-analysis.md](docs/performance-analysis.md)）：
 LLM prefill 占 60%（RKLLM kernel 固定吞吐）、视觉 Attention 占编码 47%（exSDPAttention，全局注意力平方增长）；
