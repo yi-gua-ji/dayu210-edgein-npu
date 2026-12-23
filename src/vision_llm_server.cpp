@@ -17,6 +17,7 @@
 #include "rknn_api.h"
 #include "rkllm.h"
 #include <chrono>
+#include <csignal>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -28,8 +29,19 @@ static rknn_tensor_mem *in_mem = nullptr, *out_mem = nullptr, *a_in = nullptr, *
 static rknn_tensor_attr a_in_attr, a_out_attr;
 static int N = 0, D = 1536, NTOK = 0, EDIM = 2048, AN = 0, ATOK = 0, side = 0;
 static vector<float> pixels, img_vec, a_vec;
-static bool dirty = true, kv_has_image = false;
+static bool dirty = true, kv_has_image = false, kv_cleared = false;
 static int keep_history = 1;
+
+// Clear RKLLM KV at most once per rebuild cycle: repeated clear_kv_cache calls
+// within one cycle (e.g. CLEAR then JOINT-dirty) destabilize the RKNPU driver.
+static void clear_kv_once(const char *where)
+{
+    if (kv_cleared) return;
+    rkllm_clear_kv_cache(llmHandle, 1, nullptr, nullptr);
+    usleep(100000);  // let RKNPU drain before next rknn_run
+    kv_cleared = true;
+    printf("clear_kv: %s\n", where); fflush(stdout);
+}
 static string last_answer;
 
 static int sock_cb_ctx = 0;  // fd to stream answers to, 0 = stdout
@@ -98,10 +110,13 @@ static void run_ask(int fd, const string &question, bool text_only, bool allow_v
     sock_cb_ctx = 0;   // accumulate only; raw streaming would break line framing
 
     if (!use_text && dirty) {
-        if (kv_has_image) rkllm_clear_kv_cache(llmHandle, 1, nullptr, nullptr);
+        // Clear KV once before re-injecting a fresh vision embedding: a prior
+        // AUDIO-only turn leaves KV history while kv_has_image stays false.
+        clear_kv_once("vision rebuild (run_ask)");
         memcpy(in_mem->virt_addr, pixels.data(), N * D * 4);
         auto v0 = chrono::high_resolution_clock::now();
         rknn_run(rctx, NULL);
+        usleep(100000);  // drain RKNPU queue before RKLLM prefill
         vms = ms_since(v0);
         memcpy(img_vec.data(), out_mem->virt_addr, NTOK * EDIM * 4);
         dirty = false;
@@ -136,6 +151,7 @@ static void run_ask(int fd, const string &question, bool text_only, bool allow_v
     ip.keep_history = keep_history;
     auto a0 = chrono::high_resolution_clock::now();
     rkllm_run(llmHandle, &in, &ip, NULL);
+    kv_cleared = false;  // KV now contains a new turn
     send_perf(fd);
     send_line(fd, "ANS " + last_answer);
     send_line(fd, "ATIME " + to_string(ms_since(a0)));
@@ -144,6 +160,7 @@ static void run_ask(int fd, const string &question, bool text_only, bool allow_v
 
 int main(int argc, char **argv)
 {
+    signal(SIGPIPE, SIG_IGN);  // client disconnect must not kill the server mid-inference
     if (argc < 4) { fprintf(stderr, "Usage: %s vision.rknn model.rkllm port [audio.rknn]\n", argv[0]); return 1; }
     const char *rknn_path = argv[1], *llm_path = argv[2];
     int port = atoi(argv[3]);
@@ -244,6 +261,7 @@ int main(int argc, char **argv)
                 if (!recv_exact(fd, a_in->virt_addr, nb)) break;
                 auto v0 = chrono::high_resolution_clock::now();
                 rknn_run(actx, NULL);
+                usleep(100000);  // drain RKNPU queue before RKLLM prefill
                 memcpy(a_vec.data(), a_out->virt_addr, ATOK * EDIM * 4);
                 long long vms = ms_since(v0);
                 send_line(fd, "VTIME " + to_string(vms));
@@ -251,10 +269,12 @@ int main(int argc, char **argv)
                 // vision: encode if dirty, else reuse cached embeddings
                 bool include_image = !(kv_has_image && !dirty);
                 if (dirty) {
-                    if (kv_has_image) rkllm_clear_kv_cache(llmHandle, 1, nullptr, nullptr);
+                    // Clear KV once before re-injecting vision in JOINT as well.
+                    clear_kv_once("vision rebuild (joint)");
                     memcpy(in_mem->virt_addr, pixels.data(), N * D * 4);
                     auto vv0 = chrono::high_resolution_clock::now();
                     rknn_run(rctx, NULL);
+                    usleep(100000);  // drain RKNPU queue before RKLLM prefill
                     memcpy(img_vec.data(), out_mem->virt_addr, NTOK * EDIM * 4);
                     dirty = false;
                     send_line(fd, "VTIME2 " + to_string(ms_since(vv0)));
@@ -288,6 +308,7 @@ int main(int argc, char **argv)
                 ip.keep_history = keep_history;
                 auto a0 = chrono::high_resolution_clock::now();
                 rkllm_run(llmHandle, &in, &ip, NULL);
+                kv_cleared = false;  // KV now contains a new turn
                 send_perf(fd);
                 sock_cb_ctx = 0;
                 send_line(fd, "ANS " + last_answer);
@@ -302,6 +323,7 @@ int main(int argc, char **argv)
                 if (!recv_exact(fd, a_in->virt_addr, nb)) break;
                 auto v0 = chrono::high_resolution_clock::now();
                 rknn_run(actx, NULL);
+                usleep(100000);  // drain RKNPU queue before RKLLM prefill
                 memcpy(a_vec.data(), a_out->virt_addr, ATOK * EDIM * 4);
                 long long vms = ms_since(v0);
                 send_line(fd, "VTIME " + to_string(vms));
@@ -323,11 +345,12 @@ int main(int argc, char **argv)
                 ip.keep_history = keep_history;
                 auto a0 = chrono::high_resolution_clock::now();
                 rkllm_run(llmHandle, &in, &ip, NULL);
+                kv_cleared = false;  // KV now contains a new turn
                 sock_cb_ctx = 0;
                 send_line(fd, "ANS " + last_answer);
                 send_line(fd, "ATIME " + to_string(ms_since(a0)));
             } else if (cmd == "CLEAR") {
-                rkllm_clear_kv_cache(llmHandle, 1, nullptr, nullptr);
+                clear_kv_once("CLEAR");
                 kv_has_image = false; dirty = true;
                 send_line(fd, "OK cleared");
             } else if (cmd == "BYE") {

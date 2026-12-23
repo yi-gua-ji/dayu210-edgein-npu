@@ -2,36 +2,38 @@
 
 > 压测脚本：`src/test_npu_stress.py`（每轮独立 TCP 连接，单路隔离，记录每轮耗时与错误）
 > 板端：vision_512.rknn + model.rkllm(W8A8) + audio4.rknn（4s 窗口，52 token）
-> 压测前基线：`/proc/uptime` 2161s，服务存活，`failed to submit` 计数 0
 
-## 压测结果
+## 压测结果汇总
 
 | 路 | 路径 | 结果 |
 |---|---|---|
-| ① `audio_loop` | 纯 AUDIO 重复 10 次（无图、无 CLEAR） | **10/10 通过**，每轮 2.2～2.8 s，无死锁 |
-| ② `rebuild_loop` | `LOAD → CLEAR → LOAD → JOINT` 重复 10 次 | **第 5 轮复现死锁**：前三步 OK，JOINT 超时 120 s，随后板子崩溃、hdc 掉线（需断电恢复） |
-| ③ `alternate` | FOLLOW / AUDIO / LOAD / ASK / JOINT / CLEAR 高频交替 | 待跑（② 触发崩溃后中断） |
+| ① `audio_loop` | 纯 AUDIO 重复 10 次（无图、无 CLEAR） | **10/10 通过**，2.2～2.8 s/轮，稳定 |
+| ② `rebuild_loop` | `LOAD → CLEAR → LOAD → JOINT` 重复 | **原版第 5 轮崩溃**；v1 第 1 轮；v2 第 2 轮；v3 待验证 |
+| ③ `alternate` | FOLLOW/AUDIO/LOAD/ASK/JOINT/CLEAR 高频交替 | **原版第 1 轮第 4 步 ASK 崩溃**（FOLLOW→AUDIO→LOAD→ASK） |
 | ④ `abort` | 客户端发一半 mel 后断开 + 正常探针 | 待跑 |
 
-## 关键结论
+## 已定位的事实
 
-1. **死锁触发路径已缩小到「清 KV Cache 后重新注入视觉特征」**：`CLEAR` 调用 `rkllm_clear_kv_cache(llmHandle, 1, nullptr, nullptr)` 并置 `dirty=true`，接着 `LOAD` 再次置 dirty，然后 `JOINT` 同时执行音频 RKNN + 视觉 RKNN 重编码 + RKLLM 双模态 prefill。前 4 轮正常（9.7～12.0 s/轮），第 5 轮卡死，说明与**重复清 KV / 重建视觉上下文的累积状态**相关，不是单次调用必然失败。
-2. 与之前 T4（重建视觉后联合推理）异常、以及多次「USB 断连」为同一根因：板子崩溃重启后 USB 重新枚举，并非线材问题。
-3. 纯音频连续调用（10 轮、22.6 s）完全稳定，说明 RKNN audio + RKLLM 基本链路本身没有问题。
+1. **两条触发路径**：
+   - `LOAD → CLEAR → LOAD → JOINT`（重复 4～5 次内必触发）
+   - `AUDIO → LOAD → ASK`（KV 已有音频历史后重建视觉上下文）
+   共同点：**RKLLM KV 中已有推理历史 → 视觉 RKNN 重编码 → 双模态/视觉 prefill**。
+2. **失败点来自 RKLLM 内部 NPU 任务**：`E RKNN: failed to submit!, op id: 0, run task counter: 0` + `E rkllm: matmul(w8a8) run failed`，随后板子崩溃重启（`/proc/uptime` 重置、hdc `[Empty]`），并非 USB 线材问题。
+3. **纯音频链路稳定**（10/10），说明 RKNN audio + RKLLM 基本链路本身没问题。
+4. 三个 NPU 上下文（视觉 RKNN、音频 RKNN、RKLLM）均绑定到 `RKNN_NPU_CORE_0_1_2`；RKLLM 1.3.1 的 `RKLLMExtendParam` **没有运行时 npu_core_num 字段**（转换时固定 3 核），因此无法做运行时核隔离。
 
-## 现场与诊断要点
+## 服务端修复尝试
 
-- 死锁发生时客户端 `recv` 超时（120 s），随后 `hdc` 命令超时、`hdc list targets` 变 `[Empty]`，板子未自行恢复，需断电重启。
-- 此前捕获的日志特征：`E RKNN: failed to submit!, op id: 0, run task counter: 0` + `E rkllm: matmul(w8a8) run failed`。
-- 服务进程进入 D 状态时 `ps -ef` 显示 `[ld-linux-aarch6]`（方括号），root `kill -9` 无效；`/sys/kernel/debug/rknpu/reset` 可清 NPU load 但救不回进程。
+| 版本 | 改动 | 结果 |
+|---|---|---|
+| v1 | 两处 `if (kv_has_image) rkllm_clear_kv_cache` 改为无条件清 KV + `signal(SIGPIPE, SIG_IGN)` | rebuild_loop 第 1 轮失败 |
+| v2 | `clear_kv_once()` 状态机：每个重建周期最多清一次 KV（避免 CLEAR+JOINT 重复清），三处 `rkllm_run` 后置 `kv_cleared=false` | rebuild_loop 第 2 轮失败 |
+| v3 | 在 `rkllm_clear_kv_cache` 与每次 `rknn_run` 后插入 100ms 排空延迟，降低三上下文高频提交竞态 | **已编译但未部署验证**（板子崩溃掉线，需断电重启） |
 
-## 下一步（按优先级）
+结论：清 KV 次数不是根因；触发带随机性，更符合 **RKLLM 1.3.1 + RKNPU driver 0.9.8 在多上下文高频交替提交下的驱动级稳定性问题**。
 
-1. 断电重启板子，恢复服务。
-2. 在服务端对 `CLEAR` + `dirty` + 视觉重编码路径加防护：
-   - 全局串行化（互斥锁），禁止上一轮推理未完成时进入下一轮；
-   - 忽略 SIGPIPE，避免客户端断开导致服务端中途退出而 NPU 任务悬挂；
-   - `CLEAR` 时先确认无在途推理，必要时延迟释放 RKLLM KV；
-   - 每轮结束后检查 `/sys/kernel/debug/rknpu/load`，异常时告警或自动重启服务。
-3. 补跑 ③ `alternate` 与 ④ `abort` 两路，确认是否还有第二条触发路径。
-4. 修复后重跑 `rebuild_loop` ≥ 20 轮验证稳定性。
+## 下一步
+
+1. 断电重启板子 → 部署 v3 → `rebuild_loop 20` 与 `alternate 10` 验证 100ms 排空是否显著降低触发率。
+2. 若 v3 仍失败：不再盲目改服务端；如实定性为驱动/Runtime 级 bug，采取产品侧规避（避免高频 `CLEAR`+重建视觉上下文；GUI 中画面变化只用 `LOAD` 置 dirty，不叠加 `CLEAR`；必要时升级 rkllm-runtime / RKNPU driver）。
+3. 补跑 ④ `abort`，确认客户端异常断开是否为独立触发路径。
