@@ -52,5 +52,7 @@ def wav_to_board_bin(wav16k, out_path):
         m = np.pad(m, ((0, 0), (0, 1003 - m.shape[1])))
     else:
         m = m[:, :1003]
-    m.T.astype(np.float32).tofile(out_path)
+    # Board RKNN audio input is (1,128,T) channel-major C-order; m is (128,T).
+    # DO NOT transpose to frame-major (.T) — that corrupts the mel layout.
+    m.astype(np.float32).tofile(out_path)
     return m.shape
