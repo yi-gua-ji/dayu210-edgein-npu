@@ -9,11 +9,11 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
-SRC = Path("/opt/models/edgein-bf16")
-OUT = Path("/opt/models/vision-onnx")
 import os
+SRC = Path(os.environ.get("SRC", "/home/ycg/edgein/bf16"))
+OUT = Path(os.environ.get("OUTDIR", "/home/ycg/edgein/out/vision-onnx"))
 SIZE, PS = int(os.environ.get("VSIZE", "384")), 16
-OUT.mkdir(exist_ok=True)
+OUT.mkdir(parents=True, exist_ok=True)
 
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel, Qwen3_5VisionConfig  # noqa: E402
 
@@ -89,7 +89,8 @@ def _sdpa_no_gqa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=Fal
 torch.nn.functional.scaled_dot_product_attention = _sdpa_no_gqa
 
 torch.onnx.export(wrap, (pv.to(torch.float32),), str(onnx_path), opset_version=17,
-                  do_constant_folding=True, input_names=["pixel_values"], output_names=["image_embed"])
+                  do_constant_folding=True, dynamo=False,
+                  input_names=["pixel_values"], output_names=["image_embed"])
 print("exported:", onnx_path, f"{onnx_path.stat().st_size/1e6:.1f} MB", flush=True)
 
 import numpy as np  # noqa: E402

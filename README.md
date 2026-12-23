@@ -41,7 +41,7 @@
 | ~~P1 流式分句朗读~~ | — | **已完成**（见已完成表，commit a69bc88） |
 | ~~P1 实时屏幕流输入~~ | — | **已完成**（见已完成表，commit 45ff797；只用 LOAD 不叠加 CLEAR 规避死锁） |
 | ~~P1 VAD 自动监听~~ | — | **已完成**（commit 6033524）：免按住说话；真正的「开口打断朗读」待 AEC 后实现，当前用 TTS 门控 + 按住说话打断 |
-| P2 视觉混合量化（INT8 matmul + FP16 敏感层） | 编码 3.1s → 1.8~2.2s | 全 INT8 已证实不可用（cosine 0.24-0.38）；收益大但需逐层精度验证 |
+| P2 视觉混合量化（INT8 matmul + FP16 敏感层） | 编码 3.1s → 1.8~2.2s | 自动混合量化已探明不可用（RKNN 2.3.2 `hybrid_proposal` 要求 expand batch，本模型无 batch 维）；全 INT8 cosine 0.242；手工 QDQ 暂缓，详见 docs/hybrid-quant-probe.md |
 | P2 2s 音频窗口 | 音频 prefill 再省 ~0.4s | 4s 纯音频回答已约 2.6s，边际收益低，暂缓 |
 | P2 视觉 Token 压缩 | prefill 线性下降 | 需精度验证（位置编码/OCR） |
 | P3 自研推理引擎 / 原生 Talker | 长期突破原生全双工限制 | **被 RKLLM 隐藏层接口阻塞**（见结论），需 MNN RK3588 后端或自研执行层，数周级 |

@@ -5,14 +5,15 @@ import torch
 from PIL import Image
 
 S = int(os.environ.get("VSIZE", "384"))
-OUT = f"/opt/models/vision-onnx/calib{S}"
+OUT = os.path.join(os.environ.get("OUTDIR", "/home/ycg/edgein/out/vision-onnx"), f"calib{S}")
 os.makedirs(OUT, exist_ok=True)
 
 import sys
 sys.path.insert(0, "/opt/edgein-int8/source")
 from edgeinstant.hf.processing_edgeinstant import EdgeInstantProcessor
 
-proc = EdgeInstantProcessor.from_pretrained("/opt/models/edgein-bf16", local_files_only=True)
+proc = EdgeInstantProcessor.from_pretrained(
+    os.environ.get("SRC", "/home/ycg/edgein/bf16"), local_files_only=True)
 
 colors = [
     (220, 30, 30), (30, 200, 40), (30, 60, 220), (240, 240, 240),
