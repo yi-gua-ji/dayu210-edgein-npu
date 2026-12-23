@@ -22,7 +22,7 @@
 | **视觉 KV 复用** | 同画面追问 prefill 336→80 token（省 3.4s）；纯文本追问 0.7s |
 | 画面变化自动重建 | LOAD 置 dirty → 重编码 + 重 prefill，无需手动清上下文 |
 | **图音联合 5 轮回归** | 修复 mel 布局后 5/5 通过（视觉/语音分别判定、CLEAR 隔离），详见 docs/kv-regression-result.txt |
-| **PC 端 TTS 朗读** | Windows SAPI 中文（Huihui）离线合成，新回答自动打断上一段 |
+| **PC 端 TTS 朗读（流式分句）** | Windows SAPI 中文（Huihui）离线合成；板端逐 token 流式输出，PC 按句边界即时投递朗读，首句打断旧回答、同回答后续句排队 |
 | **PC 麦克风输入** | 按住说话 → PC 端 mel（与官方 RunningWhisper 逐位一致，cosine=1.0）→ 板端回答 → 朗读 |
 | 精确计时 | RKLLMResult.perf 分离 prefill/生成耗时与内存；RKNN 逐算子 perf 报告 |
 | 多设备 hdc | 自动识别 DAYU210 序列号（`-t`），多板共存可用 |
@@ -33,10 +33,10 @@
 
 | 任务 | 预期收益 | 说明 |
 |---|---|---|
-| P0 NPU 死锁专项压测 | 连续运行稳定性 | 连续多轮 JOINT 曾触发 `failed to submit` → D 状态进程（仅断电恢复）；先缩小触发路径再加服务端串行化/SIGPIPE 防护，详见 docs/kv-regression-result.txt |
+| ~~P0 NPU 死锁专项压测~~ | 已定位未根治 | 四路压测定位两条触发路径（KV 已有历史→视觉重编码），v1/v2/v3 服务端缓解均无效，定性为 RKLLM 1.3.1 + RKNPU 0.9.8 驱动级问题；详见 docs/npu-stress-result.txt |
 | ~~P0 GQA 展开优化~~ | — | **已核查取消**：视觉塔原生即标准 MHA（Q/K/V 各 16 头，QKV 权重 [3072,1024] 原始即如此），不存在 GQA 展开；详见 docs/gqa-analysis.md |
 | ~~P0 KV 复用多轮语义回归~~ | — | **已完成**：修复 mel 布局后 5/5 通过 |
-| P1 流式分句朗读 | 长回答感知延迟减半 | 板端已流式回调，PC 端按句喂 TTS；改动最小、收益直接，建议先做 |
+| ~~P1 流式分句朗读~~ | — | **已完成**（见已完成表，commit a69bc88） |
 | P1 实时屏幕流输入 | 持续环境感知 + 提前视觉编码 | 采集 + 变化检测 + 自动 LOAD/JOINT；用户开口前已完成视觉 prefill，语音提问只需追加音频 token |
 | P1 VAD 自动监听 + 语音打断 | 免按住说话，开口即打断 | Silero/WebRTC VAD + AEC（避免 TTS 扬声器回授自激）；依赖 P0 稳定性 |
 | P2 视觉混合量化（INT8 matmul + FP16 敏感层） | 编码 3.1s → 1.8~2.2s | 全 INT8 已证实不可用（cosine 0.24-0.38）；收益大但需逐层精度验证 |
