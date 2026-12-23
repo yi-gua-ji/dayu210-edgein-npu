@@ -10,7 +10,16 @@ static float g_prefill_ms = -1;
 static int g_prefill_tokens = -1;
 static int g_gen_tokens = 0;
 
+static int g_dbg = 0;
 static int cb(RKLLMResult *result, void *userdata, LLMCallState state) {
+    if (!g_dbg) {
+        g_dbg = 1;
+        printf("  cb state=%d prefill_tokens=%d prefill_ms=%.1f gen_tokens=%d gen_ms=%.1f text='%s'\n",
+               state, result->perf.prefill_tokens, result->perf.prefill_time_ms,
+               result->perf.generate_tokens, result->perf.generate_time_ms,
+               result->text ? result->text : "");
+        fflush(stdout);
+    }
     if (state == RKLLM_RUN_NORMAL || state == RKLLM_RUN_FINISH) {
         if (result->perf.prefill_tokens > 0) {
             g_prefill_ms = result->perf.prefill_time_ms;
@@ -21,9 +30,47 @@ static int cb(RKLLMResult *result, void *userdata, LLMCallState state) {
     return 0;
 }
 
+static double g_last_ms = -1;
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+static int g_prompt_mode = 0;
+static int g_seq = 0;  // vary input each run to defeat KV-cache prefix reuse
+
 static int run_once(LLMHandle h, int n) {
+    g_seq++;
+    if (g_prompt_mode) {
+        char *p = (char *)malloc(n * 3 + 1);
+        for (int i = 0; i < n; i++) {
+            // vary first token each call: "中" / "文" / "国"
+            const char *ch = (i == 0 && g_seq % 3 == 1) ? "\xe6\x96\x87"
+                           : (i == 0 && g_seq % 3 == 2) ? "\xe5\x9b\xbd"
+                           : "\xe4\xb8\xad";
+            memcpy(p + i * 3, ch, 3);
+        }
+        p[n * 3] = 0;
+        RKLLMInput in; memset(&in, 0, sizeof(in));
+        in.role = "user";
+        in.input_type = RKLLM_INPUT_PROMPT;
+        in.prompt_input = p;
+        RKLLMInferParam ip; memset(&ip, 0, sizeof(ip));
+        ip.mode = RKLLM_INFER_GENERATE;
+        ip.keep_history = 0;
+        ip.max_new_tokens = 1;
+        g_prefill_ms = -1; g_prefill_tokens = -1; g_gen_tokens = 0;
+        double t0 = now_ms();
+        int ret = rkllm_run(h, &in, &ip, NULL);
+        g_last_ms = now_ms() - t0;
+        free(p);
+        if (ret != 0) { printf("rkllm_run(prompt) fail %d\n", ret); return 1; }
+        return 0;
+    }
     int32_t *ids = (int32_t *)malloc(n * sizeof(int32_t));
-    for (int i = 0; i < n; i++) ids[i] = 100 + (i % 8000);  // no special tokens
+    for (int i = 0; i < n; i++) ids[i] = 100 + ((i + g_seq * 7919) % 8000);  // no special tokens, unique prefix
 
     RKLLMInput in; memset(&in, 0, sizeof(in));
     in.role = "user";
@@ -37,7 +84,9 @@ static int run_once(LLMHandle h, int n) {
     ip.max_new_tokens = 1;
 
     g_prefill_ms = -1; g_prefill_tokens = -1; g_gen_tokens = 0;
+    double t0 = now_ms();
     int ret = rkllm_run(h, &in, &ip, NULL);
+    g_last_ms = now_ms() - t0;
     free(ids);
     if (ret != 0) { printf("rkllm_run fail %d\n", ret); return 1; }
     return 0;
@@ -57,22 +106,24 @@ int main(int argc, char **argv) {
     LLMHandle h = nullptr;
     if (rkllm_init(&h, &param, &cbk) != 0) { printf("rkllm_init fail\n"); return 1; }
     printf("MODEL %s\n", argv[1]); fflush(stdout);
+    int start_arg = 2;
+    if (argc > 2 && strcmp(argv[2], "prompt") == 0) { g_prompt_mode = 1; start_arg = 3; }
 
-    for (int a = 2; a < argc; a++) {
+    for (int a = start_arg; a < argc; a++) {
         int n = atoi(argv[a]);
         run_once(h, n);  // warmup
-        double sum = 0, tok = 0;
+        double sum = 0, sum_perf = 0;
+        int perf_cnt = 0;
         for (int k = 0; k < 3; k++) {
             if (run_once(h, n)) return 1;
-            if (g_prefill_ms > 0) { sum += g_prefill_ms; tok += g_prefill_tokens; }
+            sum += g_last_ms;
+            if (g_prefill_ms > 0) { sum_perf += g_prefill_ms; perf_cnt++; }
         }
-        if (tok > 0) {
-            double avg = sum / 3.0;
-            printf("  N=%3d  prefill=%.1f ms  tokens=%.0f  %.1f tok/s\n",
-                   n, avg, tok / 3.0, (tok / 3.0) / (avg / 1000.0));
-        } else {
-            printf("  N=%3d  no perf stat\n", n);
-        }
+        double avg = sum / 3.0;
+        printf("  N=%3d  wall=%.1f ms  %.1f tok/s  gen=%d", n, avg, n / (avg / 1000.0), g_gen_tokens);
+        if (perf_cnt) printf("  perf=%.1f ms  %.1f tok/s", sum_perf / perf_cnt,
+                             (double)n / (sum_perf / perf_cnt / 1000.0));
+        printf("\n");
         fflush(stdout);
     }
     rkllm_destroy(h);
