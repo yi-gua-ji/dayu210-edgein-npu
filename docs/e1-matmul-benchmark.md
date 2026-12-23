@@ -34,7 +34,26 @@
 4. **FP16 在 M≥256 时明显低于 W8A8**（0.32 vs 0.96 TOPS），印证 Thinker 用 W8A8 的选择正确；
    视觉塔保持 FP16 属于精度约束而非性能偏好。
 
+## 附：EdgeIn Thinker 纯文本 prefill 基线（E0 统一口径）
+
+用 `src/prefill_bench.c`（`RKLLM_INPUT_TOKEN` 精确控制 token 数，纯文本无视觉/音频，预热 1 次 + 测 3 次）：
+
+| 输入 tokens | prefill 耗时 | 吞吐 |
+|---:|---:|---:|
+| 64 | 716.8 ms | 89.3 tok/s |
+| 128 | 1436.8 ms | 89.1 tok/s |
+| 256 | 2853.6 ms | 89.7 tok/s |
+| 512 | 5702.5 ms | 89.8 tok/s |
+
+**稳定 ~89.5 tok/s（11.2 ms/token）**，线性度极好。折算有效算力 \(4\times89.5=0.358\) TOPS ≈ 6% 峰值，
+仍只有单 GEMM 峰值 0.964 TOPS 的 **37%**。
+
+日志同时暴露 RKLLM 1.3.1 的线性注意力缓存复用行为：
+`W rkllm: KV cache reuse failed: require full prefix match and cache_tokens < input_tokens. got cache=64(matched=64) input=64. Cache cleared.`
+每次等长输入都尝试复用后清空缓存——这与 P0-D Deadlock 中「清 KV 后重建」的触发路径高度相关。
+
 ## 与 E0 的关系
 
-E1 给出硬件 GEMM 基线（~0.96 TOPS）；E0 多模型对照（标准 Attention vs 混合线性注意力）将回答：
-损失的那 3.7 倍究竟来自 GatedDeltaNet 架构/kernel，还是 RKLLM 运行时整体调度。
+E1 给出硬件 GEMM 基线（~0.96 TOPS），Thinker 纯文本基线 89.5 tok/s（0.358 TOPS）；
+E0 多模型对照（标准 Attention vs 混合线性注意力）将回答：
+损失的那 2.7 倍究竟来自 GatedDeltaNet 架构/kernel，还是 RKLLM 运行时整体调度。
