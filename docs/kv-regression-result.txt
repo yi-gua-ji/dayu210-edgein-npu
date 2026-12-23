@@ -1,75 +1,54 @@
-# P0-C：图音联合 KV 多轮回归测试结果（2026-12-22）
+# P0-C / P0-F：图音联合 KV 多轮回归测试结果（最终版，2026-12-23）
 
-> 测试脚本：`src/test_kv_regression.py`（每轮独立 TCP 连接；板端 KV 状态跨连接保留）
-> 板端：vision_512 + model.rkllm(W8A8) + audio4.rknn（4s 窗口，52 token）
-> 服务端：vision_llm_server_ch（prompt 修复版：`<image><audio>` 直接相邻）
+> 测试脚本：`src/test_kv_regression.py`（每轮独立 TCP 连接；视觉/音频关键词分别判定；mel 前缀 cosine 校验）
+> 板端：vision_512.rknn + model.rkllm(W8A8) + **audio4.rknn（4s 窗口，52 token）**
+> 服务端：vision_llm_server_ch（JOINT prompt `<image><audio>` 相邻 + READY audio dims）
+> 音频：edge-tts 合成「中国的首都是哪里」，16 kHz mono，经修复后的 `mel_pc.py` 生成**通道优先 (128,403) C 序** mel
 
-## 测试结果（T1-T3 实测通过，T4/T5 因板端 NPU 死锁未完成）
+**重要**：此前使用帧优先 `(403,128)` mel 的 T1-T3 结果已作废（详见下方根因），本文件为修复后的最终实测结果。
+
+## 测试结果：5/5 PASS
 
 | 轮次 | 场景 | 回答 | PERF | 判定 |
 |---|---|---|---|---|
-| T1 | 首轮图音联合（图像+语音同时注入） | "画面是红色的。您问的是'血量'…" | prefill 5272ms/336tok gen 2775ms/26tok | PASS（颜色正确）但**语音识别错误** |
-| T2 | 同画面 KV 复用追问 | "屏幕还是红色。" | prefill **1806ms/80tok**（336→80） | PASS |
-| T3 | 纯音频轮复用屏幕 KV | "屏幕是红色的。" | — | PASS（屏幕上下文跨连接保留） |
-| T4 | 重建视觉后联合推理 | （客户端超时，服务端仍在处理） | — | 未完成 |
-| T5 | CLEAR 隔离 | （服务死锁） | — | 未完成 |
+| T1 | 首轮图音联合（图像+语音同时注入） | 「中国的正式首都是北京…屏幕是红色的…你说的是：'我的屏幕上是什么颜色的？'」 | prefill 5257ms/336tok gen 4740ms/43tok mem 3693MB | PASS（视觉+音频均正确） |
+| T2 | 同画面 KV 复用追问 | 「中国的首都是北京。您的屏幕是红色。」 | prefill **1800ms/80tok**（336→80，省 3.4s） gen 1111ms/10tok | PASS |
+| T3 | 纯音频轮复用屏幕 KV | 「中国的正式首都是北京。屏幕是红色的。」 | — | PASS（屏幕上下文跨连接保留） |
+| T4 | 重新 LOAD 重建视觉后联合推理 | 「中国的**首都是北京**。至于屏幕的颜色，这张图片显示的是纯红色背景。」 | prefill 5241ms/332tok gen 1970ms/18tok | PASS |
+| T5 | CLEAR 后用 FOLLOW 隔离检查 | 「我不知道。」 | prefill 581ms/22tok gen 229ms/2tok | PASS（无残留上下文） |
 
-## 已确认的结论
+本轮全程无 `failed to submit`，服务未死锁。
 
-1. **KV 复用机制工作正常**：同画面追问 prefill 从 336 token 降到 80 token（省 3.4s）；
-   屏幕上下文跨连接保留，纯音频轮也能引用屏幕颜色。
-2. **JOINT prompt 修复有效**：去掉 `<image>` 与 `<audio>` 之间的固定文本"屏幕内容如图。"后，
-   模型不再把它复读为语音内容（修复前 T2/T3 会回答"我说的是屏幕内容如图"）。
+## 已确认结论
 
-## 【根因已定位 2026-12-23】音频识别异常 = mel 内存布局错误
+1. **KV 复用机制正常**：同画面追问 prefill 336→80 token（省 3.4 s）；屏幕上下文跨连接保留，纯音频轮也能引用屏幕颜色。
+2. **图音联合推理正确**：视觉（红色）与语音（北京）能同时被正确回答，T4 重建视觉后仍正确。
+3. **CLEAR 隔离正确**：FOLLOW 纯文本路径在 CLEAR 后不重新注入旧图，回答「我不知道」。
+4. **JOINT prompt 修复有效**：`<image><audio>` 直接相邻，不再复读固定文本。
+5. **audio4（4s 窗口，52 token）识别正确**：CLEAR 后 AUDIO-only 实测「中国的首都是北京。」（VTIME 260ms，ATIME 2355ms）。
 
-**决定性对照**：同一段 edge-tts 语音（内容「中国的首都是哪里」），同一块板、同一 10s 模型：
-- 帧优先布局（mel_pc 原版 `m.T`）→ 回答「你让我直接回答，不要说教。」/「没什么」/复读问题
-- 通道优先布局（`(1,128,T)` C 序）→ **「中国的首都是北京。」** ✅
+## 根因回顾：音频识别异常 = mel 内存布局（2026-12-23）
 
-原因：RKNN 音频模型输入为 `(1,128,T)` 通道优先，而 `mel_pc.py` 写盘用了 `m.T`（帧优先 `(T,128)`）。
-数值层已逐项洗清（PyTorch vs ONNX cosine=1.000000；mel_pc vs 官方 processor 逐位一致 diff 1.7e-05；
-ONNX→RKNN sim 0.99999），问题纯粹是字节布局。此前 voice0 原始 10s mel 成功是因为它采用通道优先；
-P5 提交的 mel_pc 写成帧优先后，所有此后语音测试（含「血量」）都被转置错乱的 mel 污染。
+同一段已知内容语音「中国的首都是哪里」、同一 10s 模型对照：
+- 帧优先 `(T,128)`（`m.T`，`mel_pc.py` 原版）→ 回答「你让我直接回答，不要说教。」/「没什么」/复读问题
+- 通道优先 `(1,128,T)` C 序 → **「中国的首都是北京。」** ✅
 
-**已修复**：`gui/mel_pc.py` 的 `wav_to_board_bin` 改为直接写 `m.astype(np.float32).tofile(out_path)`（去掉 `.T`）。
-需要重新生成所有 mel 文件并重跑 KV 回归（原 T1-T3 结果作废，须用修复后的 mel 复测）。
+RKNN 音频模型输入为 `(1,128,T)` 通道优先。数值层已逐项洗清（PyTorch vs ONNX cosine=1.000000；mel_pc vs 官方 processor 逐位一致 diff 1.7e-05；ONNX→RKNN sim 0.99999），问题纯粹是字节布局。`gui/mel_pc.py` 已修复（去掉 `.T`）并推送（commit 840f784 / 4066689）。
 
-## 发现的问题
+## 仍未解决：NPU 死锁（P0-D）
 
-### 问题 1：audio4.rknn 语音识别质量异常（待查）
+连续多轮 JOINT（含 CLEAR）曾触发 `failed to submit!` + `rkllm matmul(w8a8) run failed` → 服务进程 D 状态（`[ld-linux-aarch6]` 方括号名，root `kill -9` 无效）→ 板子崩溃重启（`/proc/uptime` 重置证实，非 USB 线材问题）；`/sys/kernel/debug/rknpu/reset` 可清 load 但救不回进程，唯一恢复=断电。本轮 5/5 回归未触发，说明触发条件与特定时序/状态相关，需要单独压力测试定位（建议优先压 T4 的 LOAD→CLEAR→重编码路径）。
 
-语音"中国的首都是哪里"被识别为无关内容（回答中把用户问题理解成"血量"）。
-该 mel 由 4s 窗口重新生成，与 10s 版本同源。**需要对照验证**：
-同一 wav 走 10s mel + audio.rknn(10s) 是否识别正确。
-- 若 10s 正确 → audio4.rknn 转换质量问题（优先怀疑 WSIZE=4 的分块元数据），
-  需检查 `export_audio_onnx.py` 在 WSIZE=4 下 chunk_and_pad_features 的行为。
-- 若 10s 也异常 → mel_pc 或音频链路的回归问题。
+诊断要点：D 状态进程在 `ps -ef` 中显示为 `[ld-linux-aarch6]`（方括号）；`cat /proc/uptime` 可判断是否重启；`failed to submit, run task counter: 0`。
 
-### 问题 2：连续多轮 JOINT 触发 NPU 任务死锁（P0 级稳定性问题）
-
-现象链：连续多轮联合推理（含 CLEAR）→ RKNN `failed to submit!` + `rkllm matmul(w8a8) run failed`
-→ 服务进程进入 **D 状态（不可中断睡眠）**，`kill -9`（root）无效，
-NPU debug 接口 `/sys/kernel/debug/rknpu/reset` 能清 load 但无法救回进程
-→ 唯一恢复手段：**板子断电重启**。
-
-重要澄清：此前多次"hdc 连接断开"**并非 USB/线材问题，而是板子崩溃自动重启**
-（`/proc/uptime` 重置为 61s 证实）。触发条件与多轮推理相关。
-
-诊断要点（供后续排查）：
-- D 状态进程在 `ps -ef` 中显示为 `[ld-linux-aarch6]`（方括号），常见按名字过滤的脚本会漏杀；
-- `cat /proc/uptime` 可判断板子是否重启过；
-- NPU 死锁时 `failed to submit, run task counter: 0`。
-
-### 缓解建议（待实施）
-
-1. 服务端串行化所有 NPU 操作前先检查上次推理是否完成（或加互斥超时）；
-2. 客户端禁止在推理进行中断开连接（服务端加 SIGPIPE 忽略 + 推理完成后再收发）;
-3. 每轮推理后主动检查 NPU load（/sys/kernel/debug/rknpu/load），异常即告警；
-4. 长期：升级 rkllm-runtime / RKNPU driver，或定位 1.3.1 多轮场景的已知问题。
+缓解建议：服务端串行化 + 忽略 SIGPIPE + 推理完成后再收发；每轮检查 `/sys/kernel/debug/rknpu/load`；长期升级 rkllm-runtime / RKNPU driver 或定位 1.3.1 多轮场景问题。
 
 ## 复现
 
 ```
-python src/test_kv_regression.py   # 需板端服务运行中（audio4.rknn）
+# 板端启动（4s 音频档）
+./lib/ld-linux-aarch64.so.1 --library-path ./lib ./vision_llm_server_ch \
+    vision_512.rknn model.rkllm 9000 audio4.rknn
+# PC 侧
+python src/test_kv_regression.py
 ```

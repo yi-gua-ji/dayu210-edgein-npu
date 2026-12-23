@@ -74,11 +74,17 @@ mel = open(MEL, "rb").read()
 
 if len(mel) != 128*403*4:
     raise ValueError("audio4 expects 128 x 403 float32 values")
+import numpy as np
 ref = Path(MEL).with_name("mel_voice0_10s.bin")
 if ref.exists():
-    # mel_pc.py writes m.T, i.e. contiguous frames of 128 channels.
-    if mel[:343*128*4] != ref.read_bytes()[:343*128*4]:
-        raise ValueError("voice0 valid frames differ from 10s reference")
+    # mel_pc.py writes (128,T) channel-major C-order; 4s and 10s windows share
+    # the same valid speech prefix (log-mel normalization may differ slightly).
+    a = np.frombuffer(mel, dtype="<f4").reshape(128, 403)[:, :220]
+    b = np.frombuffer(ref.read_bytes(), dtype="<f4").reshape(128, 1003)[:, :220]
+    cos = float((a.reshape(-1) @ b.reshape(-1)) / (np.linalg.norm(a) * np.linalg.norm(b)))
+    if cos < 0.999:
+        raise ValueError(f"voice0 prefix mismatch with 10s reference: cos={cos:.6f}")
+    print(f"mel prefix cosine={cos:.6f}", flush=True)
 
 # T0: clear state
 request("CLEAR")
