@@ -487,7 +487,9 @@ def mic_release():
 
 
 # ---- P1-2: continuous screen stream ----
-stream_state = {"on": False, "busy": False, "watcher": ScreenWatcher(), "prefill": True}
+# PREFILL warms visual KV (10s -> 3.2s) but increases P0-D deadlock risk;
+# keep it opt-in until the RKLLM/RKNPU driver issue is resolved.
+stream_state = {"on": False, "busy": False, "watcher": ScreenWatcher(), "prefill": False}
 
 
 def stream_upload():
@@ -538,7 +540,7 @@ def do_stream_toggle():
                       bg="#d0f0d0" if stream_state["on"] else stream_btn.default_bg)
     if stream_state["on"]:
         stream_state["watcher"].prev = None  # baseline on current screen
-        log("屏幕流已开启（画面变化自动 LOAD + 预热视觉 KV，不叠加 CLEAR）", "sys")
+        log("屏幕流已开启（画面变化自动 LOAD，不叠加 CLEAR；PREFILL 预热默认关闭以规避死锁）", "sys")
     else:
         log("屏幕流已关闭", "sys")
 

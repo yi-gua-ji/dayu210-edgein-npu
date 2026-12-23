@@ -1,0 +1,27 @@
+# P1 端到端验收实录（2026-12-23）
+
+脚本：`src/verify_p1_e2e.py`（`USE_PREFILL=0`，GUI 默认配置）
+
+```
+=== 1. READY (GUI board_connect) ===
+   READY 1024 256 512 AUDIO 403 52
+=== 2. Screen stream: LOAD + PREFILL(False) ===
+   LOAD 6.3MB: 0.28s -> OK loaded
+=== 3. Voice question (GUI path: JOINT = vision + audio) ===
+   VTIME(audio)=339ms  TTFT(first sentence)=9.91s  total=9.91s
+   PERF: prefill=5262ms/337tok gen=1070ms/9tok mem=3694MB
+   ANS: 中国的头都是北京。屏幕是红色的。
+=== 4. KV-reuse text follow-up ===
+   TTFT=0.84s  total=0.84s  PERF: prefill=539ms/16tok gen=248ms/2tok mem=3694MB
+   ANS: 红色。
+=== 5. Second screen change (LOAD + PREFILL(False)) ===
+   LOAD=0.35s -> OK loaded
+=== 6. Voice question after second screen change (JOINT) ===
+   TimeoutError: timed out  (P0-D 死锁)
+```
+
+结论：
+- 首轮看图+语音、KV 复用追问均正确通过；视觉与语音语义均正确。
+- 第二次换画面（LOAD→JOINT）复现 P0-D 死锁；关闭 PREFILL 也无法避免。
+- 预热模式 `USE_PREFILL=1` 下的 `CLEAR→LOAD→PREFILL→AUDIO` 也复现 86 次 failed to submit。
+- 详细性能分解见 `docs/p1-performance-analysis.md`。
