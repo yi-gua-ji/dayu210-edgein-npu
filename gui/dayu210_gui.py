@@ -38,11 +38,16 @@ def tts_loop():
         pass
     speaker.Rate = 1
     while True:
-        text = tts_q.get()
+        item = tts_q.get()
         try:
-            speaker.Speak(text, 3)  # async + purge: new answer interrupts current speech
-            while speaker.Status.RunningState == 2:  # SRIsSpeaking
-                time.sleep(0.1)
+            if isinstance(item, tuple):
+                text, purge = item
+                # SVSFlagsAsync=1, SVSFPurgeBeforeSpeak=2.
+                # First sentence of a new answer purges; follow-up sentences queue.
+                speaker.Speak(text, 3 if purge else 1)
+            else:
+                # empty string = cancel current speech (TTS toggle off)
+                speaker.Speak("", 3)
         except Exception:
             pass
 
@@ -50,11 +55,44 @@ def tts_loop():
 threading.Thread(target=tts_loop, daemon=True).start()
 
 
-def speak(text):
+def speak(text, purge=True):
     if state.get("tts_on") and text:
         clean = text.replace("板端输入预览", "").strip()
         if clean:
-            tts_q.put(clean)
+            tts_q.put((clean, purge))
+
+
+SENT_END = "。！？!?；;\n"
+
+
+class StreamSpeaker:
+    """Emit complete sentences to TTS as the board streams answer tokens."""
+
+    def __init__(self):
+        self.buf = ""
+        self.first = True
+
+    def feed(self, chunk):
+        self.buf += chunk
+        while True:
+            idx = -1
+            for ch in SENT_END:
+                p = self.buf.find(ch)
+                if p >= 0 and (idx < 0 or p < idx):
+                    idx = p
+            if idx < 0:
+                break
+            sent = self.buf[:idx + 1].strip()
+            self.buf = self.buf[idx + 1:]
+            if sent:
+                speak(sent, purge=self.first)
+                self.first = False
+
+    def flush(self):
+        sent = self.buf.strip()
+        if sent:
+            speak(sent, purge=self.first)
+        self.buf = ""
 
 
 app = tk.Tk()
@@ -131,12 +169,17 @@ def board_connect():
     if not hello.startswith("READY") or len(parts) < 4:
         sock.close()
         raise RuntimeError("板端规格异常 " + hello)
+    audio = {}
+    if "AUDIO" in parts:
+        i = parts.index("AUDIO")
+        if len(parts) > i + 2:
+            audio = {"mel_frames": int(parts[i + 1]), "atok": int(parts[i + 2])}
     state.update(sock=sock, loaded=False, asked=False,
-                 npatch=int(parts[1]), ntok=int(parts[2]), side=int(parts[3]))
+                 npatch=int(parts[1]), ntok=int(parts[2]), side=int(parts[3]), audio=audio)
     log("板端就绪: " + hello, "sys")
 
 
-def send_cmd(cmd, payload=None, expect_stream=True):
+def send_cmd(cmd, payload=None, expect_stream=True, speak_stream=False):
     with state["lock"]:
         sock = state.get("sock")
         if sock is None:
@@ -145,31 +188,44 @@ def send_cmd(cmd, payload=None, expect_stream=True):
         if payload:
             sock.sendall(payload)
         result = {"vtime": None, "answer": "", "atime": None, "perf": None}
-        while True:
-            line = recv_line(sock)
-            if line.startswith(("PERF ", "VTIME2 ", "NPPROF ")):
-                if line.startswith("PERF "):
-                    result["perf"] = line[5:]
-                elif line.startswith("VTIME2 "):
-                    result.setdefault("vtime2", line.split()[1])
-                continue
-            if result["answer"] and not line.startswith("ATIME "):
-                result["answer"] += "\n" + line
-                continue
-            if line.startswith("ERR"):
-                raise RuntimeError(line)
-            if line.startswith("VTIME "):
-                result["vtime"] = line.split()[1]
-            elif line.startswith("ANS "):
-                result["answer"] = line[4:]
-                if not expect_stream:
+        ss = StreamSpeaker() if speak_stream else None
+        try:
+            while True:
+                line = recv_line(sock)
+                if line.startswith(("PERF ", "VTIME2 ", "NPPROF ")):
+                    if line.startswith("PERF "):
+                        result["perf"] = line[5:]
+                    elif line.startswith("VTIME2 "):
+                        result.setdefault("vtime2", line.split()[1])
+                    continue
+                if result["answer"] and not line.startswith("ATIME "):
+                    result["answer"] += "\n" + line
+                    if ss:
+                        ss.feed("\n" + line)
+                    continue
+                if line.startswith("ERR"):
+                    raise RuntimeError(line)
+                if line.startswith("VTIME "):
+                    result["vtime"] = line.split()[1]
+                elif line.startswith("ANS "):
+                    result["answer"] = line[4:]
+                    if ss:
+                        ss.feed(line[4:])
+                    if not expect_stream:
+                        break
+                elif line.startswith("ATIME "):
+                    result["atime"] = line.split()[1]
                     break
-            elif line.startswith("ATIME "):
-                result["atime"] = line.split()[1]
-                break
-            elif line.startswith("OK") or line.startswith("READY") or line.startswith("ERR"):
-                result["answer"] = line
-                break
+                elif line.startswith("OK") or line.startswith("READY") or line.startswith("ERR"):
+                    result["answer"] = line
+                    break
+            if ss:
+                ss.flush()
+                result["streamed"] = True
+        except Exception:
+            if ss:
+                tts_q.put("")  # cancel partial speech on error
+            raise
         return result
 
 
@@ -279,7 +335,7 @@ def ask_common(prefix, q, tag):
             if not state["loaded"] or (prefix == "FOLLOW" and not state["asked"]):
                 raise RuntimeError("请先选图并用③提问，再使用④追问")
             log("我: " + q, "me")
-            res = send_cmd(prefix + " " + q)
+            res = send_cmd(prefix + " " + q, speak_stream=True)
             state["asked"] = True
             if res.get("vtime"):
                 log("视觉编码 " + res["vtime"] + " ms", "time")
@@ -287,7 +343,8 @@ def ask_common(prefix, q, tag):
                 log("LLM: " + res["perf"], "time")
             log("板: " + res["answer"], "bot")
             log("回答耗时 " + (res.get("atime") or "?") + " ms", "time")
-            speak(res["answer"])
+            if not res.get("streamed"):
+                speak(res["answer"])
         except Exception as e:
             log("出错: " + str(e), "bot")
     run_async(_t)
@@ -309,12 +366,13 @@ def do_audio():
             state.update(loaded=False, asked=False)
             data = open(MEL_TEST, "rb").read()
             log("语音测试：发送 10s 语音特征（内容：中国的首都是哪里？）", "me")
-            res = send_cmd(f"AUDIO {len(data)}", data)
+            res = send_cmd(f"AUDIO {len(data)}", data, speak_stream=True)
             if res.get("vtime"):
                 log("语音编码 " + res["vtime"] + " ms", "time")
             log("板: " + res["answer"], "bot")
             log("回答耗时 " + (res.get("atime") or "?") + " ms", "time")
-            speak(res["answer"])
+            if not res.get("streamed"):
+                speak(res["answer"])
         except Exception as e:
             log("出错: " + str(e), "bot")
     run_async(_t)
@@ -352,9 +410,10 @@ def mic_press():
     mic_state["stream"] = sd.InputStream(samplerate=16000, channels=1,
                                          dtype="float32", callback=cb)
     mic_state["stream"].start()
+    win = state.get("audio", {}).get("mel_frames", 1003) / 100.0
     mic_btn.config(text="🎤 正在录音…松开提交", bg="#ffd0d0")
-    log("录音中…（最长 10 秒）", "sys")
-    state["mic_deadline"] = time.time() + 10
+    log(f"录音中…（最长 {win:.0f} 秒）", "sys")
+    state["mic_deadline"] = time.time() + win
 
 
 def mic_auto_check():
@@ -382,14 +441,15 @@ def mic_release():
         try:
             state.update(loaded=False, asked=False)
             binp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mic_mel.bin")
-            shape = mel_pc.wav_to_board_bin(wav, binp)
+            frames = state.get("audio", {}).get("mel_frames", 1003)
+            shape = mel_pc.wav_to_board_bin(wav, binp, target_frames=frames)
             data = open(binp, "rb").read()
             # 有画面且已预填充（或待预填充）→ 走联合推理；无画面 → 纯语音
             if state.get("loaded"):
                 cmd = f"JOINT {len(data)} 请听我的语音提问，并结合屏幕内容直接回答。"
             else:
                 cmd = f"AUDIO {len(data)} 请听我的语音提问，并直接回答。"
-            res = send_cmd(cmd, data)
+            res = send_cmd(cmd, data, speak_stream=True)
             if res.get("vtime"):
                 log("语音编码 " + res["vtime"] + " ms", "time")
             if res.get("vtime2"):
@@ -398,7 +458,8 @@ def mic_release():
                 log("LLM: " + res["perf"], "time")
             log("板: " + res["answer"], "bot")
             log("回答耗时 " + (res.get("atime") or "?") + " ms", "time")
-            speak(res["answer"])
+            if not res.get("streamed"):
+                speak(res["answer"])
         except Exception as e:
             log("出错: " + str(e), "bot")
     run_async(_t)
