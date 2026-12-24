@@ -652,8 +652,8 @@ static void forward_chunk(Layer *L, Session *S, const float *x_in, float *h, flo
             if (rk_load(&L[i].md, RKNN(n), M*FFN, o_out, 1)) exit(1);
         }
         double t0 = now_ms(), ta, tb, tc, td, te, tf, tg;
-        int qkv_fused = (L[i].qkv.ia.type == RKNN_TENSOR_INT8);
-        int mu_fused = (L[i].mu.ia.type == RKNN_TENSOR_INT8);
+        int qkv_fused = (L[i].qkv.ia.type == RKNN_TENSOR_INT8) && !getenv("E4B_NOFUSE");
+        int mu_fused = (L[i].mu.ia.type == RKNN_TENSOR_INT8) && !getenv("E4B_NOFUSE");
         if (qkv_fused) { rmsnorm_quant8(xc, L[i].w_in, &L[i].qkv, M, HID); ta = now_ms(); rk_run_preq(&L[i].qkv); }
         else { rmsnorm(xc, L[i].w_in, h, M, HID); ta = now_ms(); rk_run(&L[i].qkv, h); }
         tb = now_ms();
