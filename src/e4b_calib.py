@@ -17,9 +17,9 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
 )
 
 BF16 = "/home/ycg/edgein/bf16/model-lm-0.safetensors"
-OUT = "/home/ycg/edgein/e4b-runtime"
-M = 64
-NS = 8
+OUT = sys.argv[2] if len(sys.argv) > 2 else "/home/ycg/edgein/e4b-runtime"
+M = int(sys.argv[1]) if len(sys.argv) > 1 else 64
+NS = int(sys.argv[3]) if len(sys.argv) > 3 else 8
 PREFIX = "thinker.model.language_model."
 os.makedirs(OUT, exist_ok=True)
 cfg = json.load(open("/home/ycg/edgein/bf16/config.json"))

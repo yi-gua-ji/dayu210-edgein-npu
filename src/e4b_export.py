@@ -9,8 +9,8 @@ from safetensors import safe_open
 from rknn.api import RKNN
 
 BF16 = "/home/ycg/edgein/bf16/model-lm-0.safetensors"
-OUT = "/home/ycg/edgein/e4b-runtime"
-M = 64
+OUT = sys.argv[3] if len(sys.argv) > 3 else "/home/ycg/edgein/e4b-runtime"
+M = int(sys.argv[4]) if len(sys.argv) > 4 else 64
 PREFIX = "thinker.model.language_model."
 LAYERS = json.load(open(f"{OUT}/manifest.json"))["layers"]
 start, end = int(sys.argv[1]), int(sys.argv[2])

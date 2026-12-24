@@ -9,7 +9,10 @@
 #include <arm_neon.h>
 #include "rknn_api.h"
 
+#ifndef M
 #define M 64
+#endif
+#define CH 64
 #define NL 24
 #define H 16
 #define D 128
@@ -161,11 +164,12 @@ static double cosine(const float *a, const float *b, size_t n) {
     return dot / (sqrt(na) * sqrt(nb));
 }
 
-// GatedDeltaNet kernel (E3), inputs a,b,qkv,z from NPU qkv, output normed [M,HID]
+// GatedDeltaNet kernel (E3/E3b), processes rows in CH=64 chunks.
+// NOTE: each chunk starts from zero recurrent state (cross-chunk state propagation is E4b+).
 static void gdn_kernel(const float *qkv, const float *z, const float *b, const float *a,
                        const float *wc, const float *Alog, const float *dtb, const float *nw,
-                       float *core) {
-    float *mqkv = (float *)malloc(M * QKV * sizeof(float));
+                       float *core, int rows) {
+    float *mqkv = (float *)malloc(CH * QKV * sizeof(float));
     // pre-transpose conv weights to NEON [c4*4 + tap] layout
     float32x4_t *W = (float32x4_t *)malloc((QKV / 4) * 4 * sizeof(float32x4_t));
     for (int c4 = 0; c4 < QKV / 4; c4++) {
@@ -175,124 +179,131 @@ static void gdn_kernel(const float *qkv, const float *z, const float *b, const f
             W[c4*4+k] = vld1q_f32(v);
         }
     }
-    #pragma omp parallel for schedule(static)
-    for (int t = 0; t < M; t++) {
-        float *out = mqkv + t * QKV;
-        const float *x0 = (t >= 3) ? (qkv + (t - 3) * QKV) : NULL;
-        const float *x1 = (t >= 2) ? (qkv + (t - 2) * QKV) : NULL;
-        const float *x2 = (t >= 1) ? (qkv + (t - 1) * QKV) : NULL;
-        const float *x3 = qkv + t * QKV;
-        for (int c4 = 0; c4 < QKV / 4; c4++) {
-            int c = c4 * 4;
-            float32x4_t s = vmulq_f32(W[c4*4+3], vld1q_f32(x3 + c));
-            if (x2) s = vfmaq_f32(s, W[c4*4+2], vld1q_f32(x2 + c));
-            if (x1) s = vfmaq_f32(s, W[c4*4+1], vld1q_f32(x1 + c));
-            if (x0) s = vfmaq_f32(s, W[c4*4+0], vld1q_f32(x0 + c));
-            vst1q_f32(out + c, vsilu_fast(s));
-        }
-    }
-    free(W);
-    float *beta = (float *)malloc(M * H * sizeof(float));
-    float *gcum = (float *)malloc(M * H * sizeof(float));
-    float *decay = (float *)malloc(M * M * H * sizeof(float));
-    float *qh = (float *)malloc(H * M * D * sizeof(float));
-    float *kh = (float *)malloc(H * M * D * sizeof(float));
-    float *vh = (float *)malloc(H * M * D * sizeof(float));
+    float *beta = (float *)malloc(CH * H * sizeof(float));
+    float *gcum = (float *)malloc(CH * H * sizeof(float));
+    float *decay = (float *)malloc(CH * CH * H * sizeof(float));
+    float *qh = (float *)malloc(H * CH * D * sizeof(float));
+    float *kh = (float *)malloc(H * CH * D * sizeof(float));
+    float *vh = (float *)malloc(H * CH * D * sizeof(float));
     const float qscale = 1.0f / sqrtf((float)D);
-    #pragma omp parallel for schedule(static)
-    for (int h = 0; h < H; h++) {
-        float gacc = 0;
-        for (int t = 0; t < M; t++) {
-            beta[t * H + h] = sigmoid(b[t * H + h]);
-            gacc += -expf(Alog[h]) * softplus(a[t * H + h] + dtb[h]);
-            gcum[t * H + h] = gacc;
-            for (int j = 0; j <= t; j++) decay[(h*M+t)*M+j] = fast_exp(gacc - gcum[j*H+h]);
-            for (int j = t+1; j < M; j++) decay[(h*M+t)*M+j] = 0;
-        }
-        for (int t = 0; t < M; t++) {
-            const float *src = mqkv + t * QKV;
-            float *qp = qh + (h*M+t)*D, *kp = kh + (h*M+t)*D, *vp = vh + (h*M+t)*D;
-            float sq = 0, sk = 0;
-            for (int d = 0; d < D; d++) {
-                qp[d] = src[h*D+d]; sq += qp[d]*qp[d];
-                kp[d] = src[D*H+h*D+d]; sk += kp[d]*kp[d];
-                vp[d] = src[2*D*H+h*D+d];
+
+    for (int cs = 0; cs < rows; cs += CH) {
+        int cm = rows - cs < CH ? rows - cs : CH;
+        const float *qkv_c = qkv + cs * QKV, *z_c = z + cs * HID;
+        const float *b_c = b + cs * H, *a_c = a + cs * H;
+        float *core_c = core + cs * HID;
+        #pragma omp parallel for schedule(static)
+        for (int t = 0; t < cm; t++) {
+            float *out = mqkv + t * QKV;
+            int gt = cs + t;
+            const float *x0 = (gt >= 3) ? (qkv + (gt - 3) * QKV) : NULL;
+            const float *x1 = (gt >= 2) ? (qkv + (gt - 2) * QKV) : NULL;
+            const float *x2 = (gt >= 1) ? (qkv + (gt - 1) * QKV) : NULL;
+            const float *x3 = qkv_c + t * QKV;
+            for (int c4 = 0; c4 < QKV / 4; c4++) {
+                int c = c4 * 4;
+                float32x4_t s = vmulq_f32(W[c4*4+3], vld1q_f32(x3 + c));
+                if (x2) s = vfmaq_f32(s, W[c4*4+2], vld1q_f32(x2 + c));
+                if (x1) s = vfmaq_f32(s, W[c4*4+1], vld1q_f32(x1 + c));
+                if (x0) s = vfmaq_f32(s, W[c4*4+0], vld1q_f32(x0 + c));
+                vst1q_f32(out + c, vsilu_fast(s));
             }
-            float rq = qscale / sqrtf(sq + EPS), rk = 1.0f / sqrtf(sk + EPS);
-            for (int d = 0; d < D; d++) { qp[d] *= rq; kp[d] *= rk; }
+        }
+        #pragma omp parallel for schedule(static)
+        for (int h = 0; h < H; h++) {
+            float gacc = 0;
+            for (int t = 0; t < cm; t++) {
+                beta[t * H + h] = sigmoid(b_c[t * H + h]);
+                gacc += -expf(Alog[h]) * softplus(a_c[t * H + h] + dtb[h]);
+                gcum[t * H + h] = gacc;
+                for (int j = 0; j <= t; j++) decay[(h*CH+t)*CH+j] = fast_exp(gacc - gcum[j*H+h]);
+                for (int j = t+1; j < cm; j++) decay[(h*CH+t)*CH+j] = 0;
+            }
+            for (int t = 0; t < cm; t++) {
+                const float *src = mqkv + t * QKV;
+                float *qp = qh + (h*CH+t)*D, *kp = kh + (h*CH+t)*D, *vp = vh + (h*CH+t)*D;
+                float sq = 0, sk = 0;
+                for (int d = 0; d < D; d++) {
+                    qp[d] = src[h*D+d]; sq += qp[d]*qp[d];
+                    kp[d] = src[D*H+h*D+d]; sk += kp[d]*kp[d];
+                    vp[d] = src[2*D*H+h*D+d];
+                }
+                float rq = qscale / sqrtf(sq + EPS), rk = 1.0f / sqrtf(sk + EPS);
+                for (int d = 0; d < D; d++) { qp[d] *= rq; kp[d] *= rk; }
+            }
+        }
+        memset(core_c, 0, cm * HID * sizeof(float));
+        #pragma omp parallel for schedule(static)
+        for (int h = 0; h < H; h++) {
+            const float * __restrict__ qhh = qh + h*CH*D, *khh = kh + h*CH*D;
+            float A[CH][CH]; for (int i=0;i<cm;i++) for(int j=0;j<cm;j++) A[i][j]=0;
+            float kb[CH][D], vb[CH][D], vt[CH][D], QK[CH][CH];
+            for (int i=0;i<cm;i++) {
+                float bi = beta[i*H+h];
+                for (int d=0;d<D;d++) { kb[i][d]=khh[i*D+d]*bi; vb[i][d]=vh[(h*CH+i)*D+d]*bi; }
+            }
+            for (int i=0;i<cm;i++) for(int j=0;j<=i;j++) {
+                float s=0; const float *kj=khh+j*D;
+                for(int d=0;d<D;d++) s+=kb[i][d]*kj[d];
+                A[i][j]=(j<i)?(-s*decay[(h*CH+i)*CH+j]):0.0f;
+            }
+            for (int i=1;i<cm;i++) for(int j=0;j<i;j++) {
+                float s=0; for(int m=j;m<i;m++) s+=A[i][m]*A[m][j]; A[i][j]+=s;
+            }
+            for (int i=0;i<cm;i++) A[i][i]+=1.0f;
+            for (int i=0;i<cm;i++) {
+                float32x4_t *vti = (float32x4_t *)vt[i];
+                for (int d=0;d<D/4;d++) vti[d]=vdupq_n_f32(0.0f);
+                for (int j=0;j<=i;j++) {
+                    float32x4_t av=vdupq_n_f32(A[i][j]);
+                    float32x4_t *vbj=(float32x4_t *)vb[j];
+                    for (int d=0;d<D/4;d++) vti[d]=vfmaq_f32(vti[d],av,vbj[d]);
+                }
+            }
+            for (int i=0;i<cm;i++) {
+                const float32x4_t *qp=(const float32x4_t *)(qhh+i*D);
+                for(int j=0;j<=i;j++) {
+                    const float32x4_t *kj=(const float32x4_t *)(khh+j*D);
+                    float32x4_t acc=vdupq_n_f32(0.0f);
+                    for(int e=0;e<D/4;e++) acc=vfmaq_f32(acc,qp[e],kj[e]);
+                    QK[i][j]=vaddvq_f32(acc)*decay[(h*CH+i)*CH+j];
+                }
+                for(int j=i+1;j<cm;j++) QK[i][j]=0;
+            }
+            for (int i=0;i<cm;i++) {
+                float *out = core_c + (i*H+h)*D;
+                float32x4_t *vout = (float32x4_t *)out;
+                for (int d=0;d<D/4;d++) vout[d]=vdupq_n_f32(0.0f);
+                for (int j=0;j<=i;j++) {
+                    float32x4_t av=vdupq_n_f32(QK[i][j]);
+                    float32x4_t *vtj=(float32x4_t *)vt[j];
+                    for (int d=0;d<D/4;d++) vout[d]=vfmaq_f32(vout[d],av,vtj[d]);
+                }
+            }
+        }
+        #pragma omp parallel for schedule(static)
+        for (int t=0;t<cm;t++) for (int h=0;h<H;h++) {
+            float *cp = core_c+(t*H+h)*D; const float *zp = z_c+(t*H+h)*D;
+            float var=0; for(int d=0;d<D;d++) var+=cp[d]*cp[d];
+            float32x4_t r=vdupq_n_f32(1.0f/sqrtf(var/D+EPS));
+            for(int d=0;d<D;d+=4) {
+                float32x4_t c=vld1q_f32(cp+d), nwv=vld1q_f32(nw+d);
+                vst1q_f32(cp+d, vmulq_f32(nwv, vmulq_f32(vmulq_f32(c,r), vsilu_fast(vld1q_f32(zp+d)))));
+            }
         }
     }
-    memset(core, 0, M * HID * sizeof(float));
-    #pragma omp parallel for schedule(static)
-    for (int h = 0; h < H; h++) {
-        const float * __restrict__ qhh = qh + h*M*D, *khh = kh + h*M*D, *vhh = vh + h*M*D;
-        float A[64][64]; for (int i=0;i<M;i++) for(int j=0;j<M;j++) A[i][j]=0;
-        float kb[64][D], vb[64][D], vt[64][D], QK[64][64];
-        for (int i=0;i<M;i++) {
-            float bi = beta[i*H+h];
-            for (int d=0;d<D;d++) { kb[i][d]=khh[i*D+d]*bi; vb[i][d]=vhh[i*D+d]*bi; }
-        }
-        for (int i=0;i<M;i++) for(int j=0;j<=i;j++) {
-            float s=0; const float *kj=khh+j*D;
-            for(int d=0;d<D;d++) s+=kb[i][d]*kj[d];
-            A[i][j]=(j<i)?(-s*decay[(h*M+i)*M+j]):0.0f;
-        }
-        for (int i=1;i<M;i++) for(int j=0;j<i;j++) {
-            float s=0; for(int m=j;m<i;m++) s+=A[i][m]*A[m][j]; A[i][j]+=s;
-        }
-        for (int i=0;i<M;i++) A[i][i]+=1.0f;
-        for (int i=0;i<M;i++) {
-            float32x4_t *vti = (float32x4_t *)vt[i];
-            for (int d=0;d<D/4;d++) vti[d]=vdupq_n_f32(0.0f);
-            for (int j=0;j<=i;j++) {
-                float32x4_t a=vdupq_n_f32(A[i][j]);
-                float32x4_t *vbj=(float32x4_t *)vb[j];
-                for (int d=0;d<D/4;d++) vti[d]=vfmaq_f32(vti[d],a,vbj[d]);
-            }
-        }
-        for (int i=0;i<M;i++) {
-            const float32x4_t *qp=(const float32x4_t *)qhh+i*D/4;
-            for(int j=0;j<=i;j++) {
-                const float32x4_t *kj=(const float32x4_t *)(khh+j*D);
-                float32x4_t acc=vdupq_n_f32(0.0f);
-                for(int e=0;e<D/4;e++) acc=vfmaq_f32(acc,qp[e],kj[e]);
-                QK[i][j]=vaddvq_f32(acc)*decay[(h*M+i)*M+j];
-            }
-            for(int j=i+1;j<M;j++) QK[i][j]=0;
-        }
-        for (int i=0;i<M;i++) {
-            float *out = core + (i*H+h)*D;
-            float32x4_t *vout = (float32x4_t *)out;
-            for (int d=0;d<D/4;d++) vout[d]=vdupq_n_f32(0.0f);
-            for (int j=0;j<=i;j++) {
-                float32x4_t a=vdupq_n_f32(QK[i][j]);
-                float32x4_t *vtj=(float32x4_t *)vt[j];
-                for (int d=0;d<D/4;d++) vout[d]=vfmaq_f32(vout[d],a,vtj[d]);
-            }
-        }
-    }
-    #pragma omp parallel for schedule(static)
-    for (int t=0;t<M;t++) for (int h=0;h<H;h++) {
-        float *cp = core+(t*H+h)*D; const float *zp = z+(t*H+h)*D;
-        float var=0; for(int d=0;d<D;d++) var+=cp[d]*cp[d];
-        float32x4_t r=vdupq_n_f32(1.0f/sqrtf(var/D+EPS));
-        for(int d=0;d<D;d+=4) {
-            float32x4_t c=vld1q_f32(cp+d), nwv=vld1q_f32(nw+d);
-            vst1q_f32(cp+d, vmulq_f32(nwv, vmulq_f32(vmulq_f32(c,r), vsilu_fast(vld1q_f32(zp+d)))));
-        }
-    }
-    free(mqkv); free(beta); free(gcum); free(decay); free(qh); free(kh); free(vh);
+    free(mqkv); free(W); free(beta); free(gcum); free(decay); free(qh); free(kh); free(vh);
 }
 
-// full attention kernel: q_proj[64,4096], k_proj[64,512], v_proj[64,512] -> ao[64,2048]
+// full attention kernel: q_proj[rows,4096], k_proj[rows,512], v_proj[rows,512] -> ao[rows,2048]
 static void full_attn_kernel(const float *qp, const float *kp, const float *vp,
                              const float *wq, const float *wk,
-                             const float *cos_t, const float *sin_t, float *ao) {
-    float *q = (float *)malloc(M * HQ * HD * sizeof(float));
-    float *k = (float *)malloc(M * HKV * HD * sizeof(float));
-    float *v = (float *)malloc(M * HKV * HD * sizeof(float));
+                             const float *cos_t, const float *sin_t, float *ao, int rows) {
+    float *q = (float *)malloc(rows * HQ * HD * sizeof(float));
+    float *k = (float *)malloc(rows * HKV * HD * sizeof(float));
+    float *v = (float *)malloc(rows * HKV * HD * sizeof(float));
     #pragma omp parallel for schedule(static)
-    for (int t = 0; t < M; t++) {
+    for (int t = 0; t < rows; t++) {
         const float *ct = cos_t + t * ROT, *st = sin_t + t * ROT;
         for (int h = 0; h < HQ; h++) {
             float *dst = q + (t * HQ + h) * HD;
@@ -324,9 +335,9 @@ static void full_attn_kernel(const float *qp, const float *kp, const float *vp,
     #pragma omp parallel for schedule(static)
     for (int h = 0; h < HQ; h++) {
         int kh = h / (HQ / HKV);
-        for (int i = 0; i < M; i++) {
+        float *scores = (float *)malloc(rows * sizeof(float));
+        for (int i = 0; i < rows; i++) {
             const float *qi = q + (i * HQ + h) * HD;
-            float scores[64];
             for (int j = 0; j <= i; j++) {
                 const float *kj = k + (j * HKV + kh) * HD;
                 float s = 0; for (int d = 0; d < HD; d++) s += qi[d] * kj[d];
@@ -349,6 +360,7 @@ static void full_attn_kernel(const float *qp, const float *kp, const float *vp,
                 for (int d = 0; d < HD; d++) out[d] += p * vj[d];
             }
         }
+        free(scores);
     }
     free(q); free(k); free(v);
 }
@@ -434,7 +446,7 @@ int main(int argc, char **argv) {
         rk_run(&L[i].qkv, h); t_b = now_ms();
         if (L[i].full) {
             full_attn_kernel(L[i].qkv.out_f[0], L[i].qkv.out_f[1], L[i].qkv.out_f[2],
-                             L[i].w_qnorm, L[i].w_knorm, cos_t, sin_t, ao);
+                             L[i].w_qnorm, L[i].w_knorm, cos_t, sin_t, ao, M);
             #pragma omp parallel for schedule(static)
             for (int t = 0; t < M; t++) {
                 for (int hh = 0; hh < HQ; hh++) {
@@ -449,7 +461,7 @@ int main(int argc, char **argv) {
             rk_run(&L[i].o, ao_g);
         } else {
             gdn_kernel(L[i].qkv.out_f[2], L[i].qkv.out_f[3], L[i].qkv.out_f[1], L[i].qkv.out_f[0],
-                       L[i].w_conv, L[i].w_Alog, L[i].w_dtb, L[i].w_gdn_norm, ao);
+                       L[i].w_conv, L[i].w_Alog, L[i].w_dtb, L[i].w_gdn_norm, ao, M);
             t_c = now_ms();
             rk_run(&L[i].o, ao);
         }
