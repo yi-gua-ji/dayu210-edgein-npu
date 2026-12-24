@@ -27,6 +27,7 @@
 #define KVDIM 512
 #define EPS 1e-6f
 
+static int g_dbg = 0, g_cur_layer = 0, g_qnt_checked = 0;
 static double now_ms(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
@@ -91,6 +92,35 @@ static inline float32x4_t vsigmoid_fast(float32x4_t x) {
 }
 static inline float32x4_t vsilu_fast(float32x4_t x) { return vmulq_f32(x, vsigmoid_fast(x)); }
 
+// NEON INT8 <-> float32 quant/dequant (8 lanes at a time)
+static inline void neon_dequant8(const signed char *p, float *o, int n, float sc, int zp) {
+    float32x4_t vsc = vdupq_n_f32(sc), vzp = vdupq_n_f32((float)zp);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        int16x8_t s = vmovl_s8(vld1_s8(p + i));
+        float32x4_t lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s)));
+        float32x4_t hi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(s)));
+        vst1q_f32(o + i, vmulq_f32(vsubq_f32(lo, vzp), vsc));
+        vst1q_f32(o + i + 4, vmulq_f32(vsubq_f32(hi, vzp), vsc));
+    }
+    for (; i < n; i++) o[i] = (float)(p[i] - zp) * sc;
+}
+static inline void neon_quant8(const float *in, signed char *p, int n, float sc, int zp) {
+    float32x4_t vinv = vdupq_n_f32(1.0f / sc), vzp = vdupq_n_f32((float)zp);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t a = vrndaq_f32(vaddq_f32(vmulq_f32(vld1q_f32(in + i), vinv), vzp));
+        float32x4_t b = vrndaq_f32(vaddq_f32(vmulq_f32(vld1q_f32(in + i + 4), vinv), vzp));
+        int16x4_t lo = vqmovn_s32(vcvtq_s32_f32(a));
+        int16x4_t hi = vqmovn_s32(vcvtq_s32_f32(b));
+        vst1_s8(p + i, vqmovn_s16(vcombine_s16(lo, hi)));
+    }
+    for (; i < n; i++) {
+        float v = in[i] / sc + zp;
+        p[i] = (signed char)(v > 127 ? 127 : v < -128 ? -128 : (int)roundf(v));
+    }
+}
+
 static float qnt_scale(const rknn_tensor_attr *a) {
     if (a->qnt_type == RKNN_TENSOR_QNT_DFP) return ldexpf(1.0f, -a->fl);
     if (a->qnt_type == RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC && a->scale > 0) return a->scale;
@@ -118,16 +148,30 @@ static int rk_load(RK *r, const char *path, size_t in_elems, const size_t *out_e
         r->out_n[i] = out_elems[i];
         r->out_f[i] = (float *)malloc(out_elems[i] * sizeof(float));
     }
+    if (g_dbg && g_cur_layer == 0) {
+        printf("  QNT %-22s in(t=%d q=%d fl=%d sc=%.6g zp=%d) out0(t=%d q=%d fl=%d sc=%.6g zp=%d)\n",
+               strrchr(path,'/')+1, r->ia.type, r->ia.qnt_type, r->ia.fl, r->ia.scale, r->ia.zp,
+               r->oa[0].type, r->oa[0].qnt_type, r->oa[0].fl, r->oa[0].scale, r->oa[0].zp);
+    }
     return 0;
 }
 static void rk_run(RK *r, const float *in) {
     if (r->ia.type == RKNN_TENSOR_INT8) {
         float sc = qnt_scale(&r->ia);
         int zp = (r->ia.qnt_type == RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC) ? r->ia.zp : 0;
-        signed char *p = (signed char *)r->imem->virt_addr;
-        for (size_t i = 0; i < r->isz; i++) {
-            float v = in[i] / sc + zp;
-            p[i] = (signed char)(v > 127 ? 127 : v < -128 ? -128 : (int)roundf(v));
+        neon_quant8(in, (signed char *)r->imem->virt_addr, (int)r->isz, sc, zp);
+        if (g_dbg && !g_qnt_checked) {
+            g_qnt_checked = 1;
+            float tv[64]; signed char qn[64], qs[64];
+            for (int k = 0; k < 64; k++) tv[k] = in[k % (r->isz > 64 ? r->isz : 64)] * sc;
+            neon_quant8(tv, qn, 64, sc, zp);
+            for (int k = 0; k < 64; k++) {
+                float v = tv[k] / sc + zp;
+                qs[k] = (signed char)(v > 127 ? 127 : v < -128 ? -128 : (int)roundf(v));
+            }
+            int diff = 0; for (int k = 0; k < 64; k++) if (qn[k] != qs[k]) diff++;
+            printf("QNT-SELFTEST diff=%d/64 sc=%.6g zp=%d first n=%d,%d,%d s=%d,%d,%d\n",
+                   diff, sc, zp, qn[0], qn[1], qn[2], qs[0], qs[1], qs[2]);
         }
     } else if (r->ia.type == RKNN_TENSOR_FLOAT16) {
         unsigned short *p = (unsigned short *)r->imem->virt_addr;
@@ -141,8 +185,7 @@ static void rk_run(RK *r, const float *in) {
         } else if (r->oa[i].type == RKNN_TENSOR_INT8) {
             float sc = qnt_scale(&r->oa[i]);
             int zp = (r->oa[i].qnt_type == RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC) ? r->oa[i].zp : 0;
-            signed char *p = (signed char *)r->omem[i]->virt_addr;
-            for (size_t j = 0; j < r->out_n[i]; j++) r->out_f[i][j] = (float)(p[j] - zp) * sc;
+            neon_dequant8((signed char *)r->omem[i]->virt_addr, r->out_f[i], (int)r->out_n[i], sc, zp);
         } else {
             memcpy(r->out_f[i], r->omem[i]->virt_addr, r->out_n[i] * sizeof(float));
         }
@@ -168,7 +211,7 @@ static double cosine(const float *a, const float *b, size_t n) {
 // NOTE: each chunk starts from zero recurrent state (cross-chunk state propagation is E4b+).
 static void gdn_kernel(const float *qkv, const float *z, const float *b, const float *a,
                        const float *wc, const float *Alog, const float *dtb, const float *nw,
-                       float *core, int rows) {
+                       float *core, int rows, float *state) {
     float *mqkv = (float *)malloc(CH * QKV * sizeof(float));
     // pre-transpose conv weights to NEON [c4*4 + tap] layout
     float32x4_t *W = (float32x4_t *)malloc((QKV / 4) * 4 * sizeof(float32x4_t));
@@ -270,16 +313,72 @@ static void gdn_kernel(const float *qkv, const float *z, const float *b, const f
                 }
                 for(int j=i+1;j<cm;j++) QK[i][j]=0;
             }
-            for (int i=0;i<cm;i++) {
-                float *out = core_c + (i*H+h)*D;
-                float32x4_t *vout = (float32x4_t *)out;
-                for (int d=0;d<D/4;d++) vout[d]=vdupq_n_f32(0.0f);
-                for (int j=0;j<=i;j++) {
-                    float32x4_t av=vdupq_n_f32(QK[i][j]);
-                    float32x4_t *vtj=(float32x4_t *)vt[j];
-                    for (int d=0;d<D/4;d++) vout[d]=vfmaq_f32(vout[d],av,vtj[d]);
+            if (state) {
+                // exact cross-chunk delta-rule recurrence (torch_chunk_gated_delta_rule)
+                float *S = state + h * D * D;
+                float kcd[CH][D], vnew[CH][D];
+                for (int i=0;i<cm;i++) {
+                    float32x4_t *kcdi=(float32x4_t *)kcd[i];
+                    for (int d=0;d<D/4;d++) kcdi[d]=vdupq_n_f32(0.0f);
+                    for (int j=0;j<=i;j++) {
+                        float av=A[i][j]*expf(gcum[j*H+h]);
+                        float32x4_t avv=vdupq_n_f32(av);
+                        float32x4_t *kbj=(float32x4_t *)kb[j];
+                        for (int d=0;d<D/4;d++) kcdi[d]=vfmaq_f32(kcdi[d],avv,kbj[d]);
+                    }
+                    float32x4_t *vpi=(float32x4_t *)vnew[i];
+                    for (int d=0;d<D/4;d++) vpi[d]=vdupq_n_f32(0.0f);
+                    for (int j=0;j<D;j++) {
+                        float av=kcd[i][j]; float32x4_t avv=vdupq_n_f32(av);
+                        const float32x4_t *Sj=(const float32x4_t *)(S+j*D);
+                        for (int d=0;d<D/4;d++) vpi[d]=vfmaq_f32(vpi[d],avv,Sj[d]);
+                    }
+                    float32x4_t *vti=(float32x4_t *)vt[i];
+                    for (int d=0;d<D/4;d++) vpi[d]=vsubq_f32(vti[d],vpi[d]);
+                }
+                for (int i=0;i<cm;i++) {
+                    float *out = core_c + (i*H+h)*D;
+                    float32x4_t *vout=(float32x4_t *)out;
+                    float eg=expf(gcum[i*H+h]);
+                    for (int d=0;d<D/4;d++) vout[d]=vdupq_n_f32(0.0f);
+                    for (int j=0;j<D;j++) {
+                        float av=qhh[i*D+j]*eg; float32x4_t avv=vdupq_n_f32(av);
+                        const float32x4_t *Sj=(const float32x4_t *)(S+j*D);
+                        for (int d=0;d<D/4;d++) vout[d]=vfmaq_f32(vout[d],avv,Sj[d]);
+                    }
+                    for (int j=0;j<=i;j++) {
+                        float32x4_t av=vdupq_n_f32(QK[i][j]);
+                        float32x4_t *vnj=(float32x4_t *)vnew[j];
+                        for (int d=0;d<D/4;d++) vout[d]=vfmaq_f32(vout[d],av,vnj[d]);
+                    }
+                }
+                float glast=gcum[(cm-1)*H+h], ed=expf(glast);
+                float kd[CH];
+                for (int i=0;i<cm;i++) kd[i]=expf(glast-gcum[i*H+h]);
+                for (int a=0;a<D;a++) for (int d=0;d<D;d+=4) {
+                    float32x4_t sv=vmulq_f32(vld1q_f32(S+a*D+d),vdupq_n_f32(ed));
+                    for (int i=0;i<cm;i++) {
+                        float kf=khh[i*D+a]*kd[i];
+                        sv=vfmaq_f32(sv,vdupq_n_f32(kf),vld1q_f32(vnew[i]+d));
+                    }
+                    vst1q_f32(S+a*D+d,sv);
+                }
+            } else {
+                for (int i=0;i<cm;i++) {
+                    float *out = core_c + (i*H+h)*D;
+                    float32x4_t *vout = (float32x4_t *)out;
+                    for (int d=0;d<D/4;d++) vout[d]=vdupq_n_f32(0.0f);
+                    for (int j=0;j<=i;j++) {
+                        float32x4_t av=vdupq_n_f32(QK[i][j]);
+                        float32x4_t *vtj=(float32x4_t *)vt[j];
+                        for (int d=0;d<D/4;d++) vout[d]=vfmaq_f32(vout[d],av,vtj[d]);
+                    }
                 }
             }
+        }
+        if (g_dbg && g_cur_layer == 0) {
+            char fn[256]; snprintf(fn, sizeof(fn), "/data/local/tmp/rkllm-npu/e4b-m256/dbg_core_c%d.bin", cs / CH);
+            FILE *df = fopen(fn, "wb"); if (df) { fwrite(core_c, sizeof(float), cm * HID, df); fclose(df); }
         }
         #pragma omp parallel for schedule(static)
         for (int t=0;t<cm;t++) for (int h=0;h<H;h++) {
@@ -374,6 +473,7 @@ typedef struct {
 int main(int argc, char **argv) {
     if (argc < 2) { printf("usage: %s <dir> [lazy]\n", argv[0]); return 1; }
     const char *dir = argv[1];
+    g_dbg = (getenv("E4B_DBG") != NULL);
     int lazy = (argc > 2 && strcmp(argv[2], "lazy") == 0);
     char p[640];
 #define BIN(n) (snprintf(p,sizeof(p),"%s/%s.bin",dir,n),p)
@@ -423,13 +523,16 @@ int main(int argc, char **argv) {
     float *x = load_f32(dir, "in_x", M*HID);
     float *w_final = load_f32(dir, "w_final_norm", HID);
     float *ref_final = load_f32(dir, "ref_final", M*HID);
+    float *gdn_state = (float *)calloc(H * D * D, sizeof(float));
     float *h = (float *)malloc(M*HID*sizeof(float)), *x1 = (float *)malloc(M*HID*sizeof(float));
     float *h2 = (float *)malloc(M*HID*sizeof(float)), *act = (float *)malloc(M*FFN*sizeof(float));
     float *ao = (float *)malloc(M*HID*sizeof(float)), *ao_g = (float *)malloc(M*HID*sizeof(float));
 
+    g_dbg = (getenv("E4B_DBG") != NULL);
     double t_all = now_ms();
     double sum_cos = 0;
     for (int i = 0; i < NL; i++) {
+        g_cur_layer = i;
         char tag[32], n[64]; snprintf(tag, sizeof(tag), "L%02d_", i);
         if (lazy) {
             snprintf(n, sizeof(n), "%sqkv", tag);
@@ -441,6 +544,7 @@ int main(int argc, char **argv) {
             snprintf(n, sizeof(n), "%smlp_down", tag);
             if (rk_load(&L[i].md, RKNN(n), M*FFN, o_out, 1)) return 1;
         }
+        if (g_dbg && i == 0) { char fn[256]; snprintf(fn,sizeof(fn),"/data/local/tmp/rkllm-npu/e4b-m256/dbg_L00_qkv.bin"); FILE *f=fopen(fn,"wb"); fwrite(L[0].qkv.out_f[2],sizeof(float),M*QKV,f); fclose(f); }
         double t0 = now_ms(), t_a, t_b, t_c, t_d, t_e, t_f, t_g;
         rmsnorm(x, L[i].w_in, h, M, HID); t_a = now_ms();
         rk_run(&L[i].qkv, h); t_b = now_ms();
@@ -460,12 +564,17 @@ int main(int argc, char **argv) {
             t_c = now_ms();
             rk_run(&L[i].o, ao_g);
         } else {
+            memset(gdn_state, 0, H * D * D * sizeof(float));
             gdn_kernel(L[i].qkv.out_f[2], L[i].qkv.out_f[3], L[i].qkv.out_f[1], L[i].qkv.out_f[0],
-                       L[i].w_conv, L[i].w_Alog, L[i].w_dtb, L[i].w_gdn_norm, ao, M);
+                       L[i].w_conv, L[i].w_Alog, L[i].w_dtb, L[i].w_gdn_norm, ao, M,
+                       (M > CH && !getenv("E4B_NOSTATE")) ? gdn_state : NULL);
             t_c = now_ms();
             rk_run(&L[i].o, ao);
         }
         t_d = now_ms();
+        if (g_dbg && i == 0) { char fn[256];
+            snprintf(fn,sizeof(fn),"/data/local/tmp/rkllm-npu/e4b-m256/dbg_L00_normed.bin"); FILE *f=fopen(fn,"wb"); fwrite(ao,sizeof(float),M*HID,f); fclose(f);
+            snprintf(fn,sizeof(fn),"/data/local/tmp/rkllm-npu/e4b-m256/dbg_L00_ao.bin"); f=fopen(fn,"wb"); fwrite(L[0].o.out_f[0],sizeof(float),M*HID,f); fclose(f); }
         for (int j = 0; j < M*HID; j++) x1[j] = x[j] + L[i].o.out_f[0][j];
         rmsnorm(x1, L[i].w_post, h2, M, HID); t_e = now_ms();
         rk_run(&L[i].mu, h2); t_f = now_ms();
@@ -474,7 +583,11 @@ int main(int argc, char **argv) {
             vst1q_f32(act + j, vmulq_f32(vsilu_fast(vld1q_f32(L[i].mu.out_f[0] + j)),
                                          vld1q_f32(L[i].mu.out_f[1] + j)));
         t_g = now_ms();
+        if (g_dbg && i == 0) { char fn[256];
+            snprintf(fn,sizeof(fn),"/data/local/tmp/rkllm-npu/e4b-m256/dbg_L00_act.bin"); FILE *f=fopen(fn,"wb"); fwrite(act,sizeof(float),M*FFN,f); fclose(f); }
         rk_run(&L[i].md, act);
+        if (g_dbg && i == 0) { char fn[256];
+            snprintf(fn,sizeof(fn),"/data/local/tmp/rkllm-npu/e4b-m256/dbg_L00_down.bin"); FILE *f=fopen(fn,"wb"); fwrite(L[0].md.out_f[0],sizeof(float),M*HID,f); fclose(f); }
         for (int j = 0; j < M*HID; j++) x[j] = x1[j] + L[i].md.out_f[0][j];
         double dt = now_ms() - t0;
         snprintf(n, sizeof(n), "L%02d_ref_out", i);
