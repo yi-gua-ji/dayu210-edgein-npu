@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <unistd.h>
 #include "rknn_api.h"
 
 static uint32_t fnv1a(const unsigned char *p, size_t n) {
@@ -26,6 +27,7 @@ int main(int argc, char **argv) {
     int iters = argc > 2 ? atoi(argv[2]) : 200;
     int reinit = argc > 3 ? atoi(argv[3]) : 0;
     int core = argc > 4 ? atoi(argv[4]) : 1;
+    int delay_us = argc > 5 ? atoi(argv[5]) : 0;
 
     rknn_context ctx = 0;
     rknn_tensor_attr ia;
@@ -44,7 +46,8 @@ int main(int argc, char **argv) {
             }
             if (rknn_init(&ctx, (void *)path, 0, 0, NULL) < 0) { printf("rknn_init FAIL it=%d\n", it); return 1; }
             rknn_set_core_mask(ctx, core == 0 ? RKNN_NPU_CORE_0 :
-                                    (core == 2 ? RKNN_NPU_CORE_AUTO : RKNN_NPU_CORE_0_1_2));
+                                    (core == 2 ? RKNN_NPU_CORE_AUTO :
+                                     (core == 3 ? RKNN_NPU_CORE_0_1 : RKNN_NPU_CORE_0_1_2)));
             rknn_tensor_attr t;
             memset(&t, 0, sizeof(t)); t.index = 0;
             rknn_query(ctx, RKNN_QUERY_INPUT_ATTR, &t, sizeof(t));
@@ -72,12 +75,13 @@ int main(int argc, char **argv) {
             if (it == 0) {
                 printf("PROBE %s in=%zu bytes (type=%d) n_out=%d", path, inbytes, ia.type, n_out);
                 for (int j = 0; j < n_out; j++) printf(" out%d=%zu(t=%d)", j, obytes[j], oa[j].type);
-                printf(" iters=%d reinit=%d core=%d\n", iters, reinit, core); fflush(stdout);
+                printf(" iters=%d reinit=%d core=%d delay_us=%d\n", iters, reinit, core, delay_us); fflush(stdout);
             }
         }
         memcpy(imem->virt_addr, inbuf, inbytes);
         int ret = rknn_run(ctx, NULL);
         if (ret != 0) { printf("rknn_run FAIL it=%d ret=%d\n", it, ret); return 2; }
+        if (delay_us > 0) usleep((unsigned int)delay_us);
         int bad = 0;
         for (int j = 0; j < n_out; j++) {
             unsigned char *cur = (unsigned char *)omem[j]->virt_addr;
