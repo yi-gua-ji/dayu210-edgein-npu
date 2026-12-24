@@ -22,6 +22,9 @@
 #define ROT 64
 #define QDIM 4096
 #define KVDIM 512
+#define VOCAB 248320
+#define LMHEAD_SPLIT 32
+#define VCHUNK (VOCAB / LMHEAD_SPLIT)
 #define EPS 1e-6f
 
 static int g_dbg = 0, g_cur_layer = 0, g_qnt_checked = 0;
@@ -220,6 +223,58 @@ static void rk_run(RK *r, const float *in) {
     g_npu_ms += t2 - t1;
     g_dequant_ms += now_ms() - t2;
 }
+
+// E5.1: 32-shard tied LM Head (248320x2048) W8A8
+static RK *g_lm = NULL;
+static float *g_logits = NULL;
+static int lm_head_load(const char *dir, int M) {
+    char p[640];
+    snprintf(p, sizeof(p), "%s/lm_head_n32_s0_w8a8.rknn", dir);
+    FILE *f = fopen(p, "rb");
+    if (!f) return 0;
+    fclose(f);
+    RK *lm = (RK *)calloc(LMHEAD_SPLIT, sizeof(RK));
+    size_t out_e[1] = {(size_t)M * VCHUNK};
+    for (int k = 0; k < LMHEAD_SPLIT; k++) {
+        snprintf(p, sizeof(p), "%s/lm_head_n32_s%d_w8a8.rknn", dir, k);
+        if (rk_load(&lm[k], p, (size_t)M * HID, out_e, 1)) return -1;
+    }
+    g_lm = lm;
+    g_logits = (float *)malloc((size_t)M * VOCAB * sizeof(float));
+    return 1;
+}
+static double lm_head_run(const char *dir, const float *h, int M, int verify) {
+    if (!g_lm) return 0;
+    double t0 = now_ms();
+    for (int k = 0; k < LMHEAD_SPLIT; k++) {
+        rk_run(&g_lm[k], h);
+        for (int t = 0; t < M; t++)
+            memcpy(g_logits + (size_t)t * VOCAB + (size_t)k * VCHUNK,
+                   g_lm[k].out_f[0] + (size_t)t * VCHUNK, VCHUNK * sizeof(float));
+    }
+    double dt = now_ms() - t0;
+    if (verify) {
+        float *ref = load_f32(dir, "ref_logits", (size_t)M * VOCAB);
+        int32_t *rt = (int32_t *)malloc(M * sizeof(int32_t));
+        char p[640]; snprintf(p, sizeof(p), "%s/ref_top1.bin", dir);
+        FILE *f = fopen(p, "rb"); fread(rt, sizeof(int32_t), M, f); fclose(f);
+        double dot = 0, na = 0, nb = 0; int hit = 0;
+        for (int t = 0; t < M; t++) {
+            int bi = 0; float bv = -1e30f;
+            for (int v = 0; v < VOCAB; v++) {
+                float a = g_logits[(size_t)t * VOCAB + v], b = ref[(size_t)t * VOCAB + v];
+                dot += (double)a * b; na += (double)a * a; nb += (double)b * b;
+                if (a > bv) { bv = a; bi = v; }
+            }
+            if (bi == rt[t]) hit++;
+        }
+        printf("E5 LMHEAD (32 shards): logits_cos=%.6f top1=%d/%d lm_ms=%.1f\n",
+               dot / (sqrt(na) * sqrt(nb)), hit, M, dt);
+        free(ref); free(rt);
+    }
+    return dt;
+}
+
 // fused RMSNorm + INT8 input quantization (skips float intermediate buffer)
 static void rmsnorm_quant8(const float *x, const float *w, RK *r, int rows, int cols) {
     float sc = qnt_scale(&r->ia);
@@ -775,6 +830,10 @@ int main(int argc, char **argv) {
         }
     }
     printf("LOADED 24 layers (M=%d total=%d mode=%s)\n", M, total, mode); fflush(stdout);
+    int has_lm = lm_head_load(dir, M);
+    if (has_lm > 0) printf("LOADED LM HEAD (32 shards, vocab=%d)\n", VOCAB);
+    else if (has_lm < 0) printf("LM HEAD LOAD FAILED\n");
+    fflush(stdout);
 
     float *in_all = load_f32(dir, "in_x", total * HID);
     float *w_final = load_f32(dir, "w_final_norm", HID);
@@ -806,6 +865,9 @@ int main(int argc, char **argv) {
         dump_f32(dir, "out_final", h, M*HID);
         printf("E5 VERIFY RESULT: avg_cos=%.6f compute=%.1f ms  tok/s=%.1f\n",
                sum_cos / (NL * (total / M)), compute_ms, total / (compute_ms / 1000.0));
+        double lm_ms = lm_head_run(dir, h, M, 1);
+        if (has_lm > 0) printf("E5 E2E (24L+LMHEAD): %.1f ms  tok/s=%.1f\n",
+                               compute_ms + lm_ms, M / ((compute_ms + lm_ms) / 1000.0));
         fflush(stdout);
     } else {
         // bench / profile: warmup then repeat, report median & P95
@@ -840,6 +902,9 @@ int main(int argc, char **argv) {
             printf("\nPROFILE KERNELS (ms/layer/run avg): gdn=%.3f (18 layers) full_sdpa=%.3f (6 layers)\n",
                    stage[8] / (NRUN * 18 * (total / M)), stage[9] / (NRUN * 6 * (total / M)));
         }
+        double lm_ms = lm_head_run(dir, h, M, 0);
+        if (has_lm > 0) printf("E5 LMHEAD latency=%.1f ms  E2E(24L+LMHEAD)=%.1f ms  tok/s=%.1f\n",
+                               lm_ms, med + lm_ms, total / ((med + lm_ms) / 1000.0));
         fflush(stdout);
     }
     return 0;
