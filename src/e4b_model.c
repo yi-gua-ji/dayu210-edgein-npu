@@ -124,6 +124,29 @@ static inline void neon_quant8(const float *in, signed char *p, int n, float sc,
     }
 }
 
+// numerical regression: neon_quant8 vs scalar roundf on half-integers, saturation, zp, tail
+static int quant_selftest(void) {
+    float scales[5] = {0.0835871f, 0.0259985f, 0.412253f, 1.0f, 0.00790324f};
+    int zps[5] = {-7, 69, 98, 0, -62};
+    int fail = 0;
+    for (int s = 0; s < 5; s++) {
+        float in[79]; signed char qn[79], qs[79];
+        for (int k = 0; k < 79; k++) {
+            float q = (float)((k % 41) - 20) + (k & 1 ? 0.5f : -0.5f);  // half-integer ties
+            if (k % 13 == 0) q = 200.0f;   // saturation high
+            if (k % 17 == 0) q = -200.0f;  // saturation low
+            in[k] = (q - (float)zps[s]) * scales[s];
+        }
+        neon_quant8(in, qn, 79, scales[s], zps[s]);
+        for (int k = 0; k < 79; k++) {
+            float v = in[k] / scales[s] + zps[s];
+            qs[k] = (signed char)(v > 127 ? 127 : v < -128 ? -128 : (int)roundf(v));
+            if (qn[k] != qs[k]) fail++;
+        }
+    }
+    return fail;
+}
+
 static float qnt_scale(const rknn_tensor_attr *a) {
     if (a->qnt_type == RKNN_TENSOR_QNT_DFP) return ldexpf(1.0f, -a->fl);
     if (a->qnt_type == RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC && a->scale > 0) return a->scale;
@@ -615,6 +638,11 @@ int main(int argc, char **argv) {
     else g_mode = 0;
     if (total < M || total % M != 0 || total > MAXSEQ) { printf("bad M/total\n"); return 1; }
     g_dbg = (getenv("E4B_DBG") != NULL);
+    if (getenv("E4B_QTEST")) {
+        int f = quant_selftest();
+        printf("QUANT-REGRESSION %s (mismatches=%d/395)\n", f ? "FAIL" : "PASS", f);
+        return f ? 1 : 0;
+    }
     g_dir = dir;
 
     float inv_freq[ROT / 2];
@@ -714,7 +742,7 @@ int main(int argc, char **argv) {
         printf("E5 %s RESULT: chunk=%d total=%d median=%.1f ms p95=%.1f ms  tok/s=%.1f  "
                "quant=%.1f npu=%.1f dequant=%.1f (per run avg)\n",
                g_mode == 2 ? "PROFILE" : "BENCH", M, total, med, p95, total / (med / 1000.0),
-               g_quant_ms / NRUN, g_npu_ms / NRUN, g_dequant_ms / NRUN);
+               g_quant_ms, g_npu_ms, g_dequant_ms);
         if (g_mode == 2) {
             const char *sn[] = {"rmsnorm_in", "qkv_npu", "attn_kernel", "o_npu",
                                 "add+rmsnorm_post", "mlp_up_npu", "silu_mul", "mlp_down_npu"};
