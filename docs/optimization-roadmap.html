@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EdgeIn-Omni-2B · DAYU210 自研 Runtime 优化全景</title>
+<style>
+:root{
+  --bg:#0b1020; --panel:#131b33; --panel2:#1a2543; --line:#2b3a63;
+  --txt:#e8eefc; --mut:#9fb0d4; --acc:#4ea8ff; --acc2:#38d39f;
+  --warn:#ffb84d; --bad:#ff6b7a; --purple:#b48cff;
+}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1200px 600px at 20% -10%,#1b2c56 0%,var(--bg) 60%);color:var(--txt);
+  font:14px/1.65 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:1320px;margin:0 auto;padding:32px 24px 80px}
+h1{font-size:30px;margin:0 0 8px;letter-spacing:.5px}
+h1 span{color:var(--acc)}
+.sub{color:var(--mut);margin-bottom:26px}
+.badge{display:inline-block;padding:2px 9px;border-radius:20px;font-size:12px;font-weight:600;border:1px solid var(--line);background:var(--panel2);margin-right:6px}
+.badge.ok{color:var(--acc2);border-color:#245f4c}
+.badge.warn{color:var(--warn);border-color:#6b4d1f}
+.badge.bad{color:var(--bad);border-color:#6b2b35}
+.badge.info{color:var(--acc);border-color:#244d78}
+
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-bottom:28px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;position:relative;overflow:hidden}
+.kpi::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--acc)}
+.kpi.g::before{background:var(--acc2)} .kpi.w::before{background:var(--warn)} .kpi.p::before{background:var(--purple)}
+.kpi .lbl{color:var(--mut);font-size:12px}
+.kpi .val{font-size:26px;font-weight:700;margin:4px 0 2px}
+.kpi .note{font-size:12px;color:var(--mut)}
+
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px}
+.tab{background:var(--panel);border:1px solid var(--line);color:var(--mut);padding:8px 16px;border-radius:10px;cursor:pointer;transition:.15s;font-weight:600}
+.tab:hover{color:var(--txt);border-color:var(--acc)}
+.tab.active{background:var(--acc);color:#07142b;border-color:var(--acc)}
+
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:22px 24px;margin-bottom:18px}
+.card h2{margin:0 0 4px;font-size:19px}
+.card .desc{color:var(--mut);font-size:13px;margin-bottom:18px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
+
+.lvl{border:1px solid var(--line);border-radius:14px;background:var(--panel2);padding:16px 18px;transition:.15s}
+.lvl:hover{border-color:var(--acc);transform:translateY(-2px)}
+.lvl .top{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+.lvl .tag{font-size:11px;font-weight:700;letter-spacing:1px;color:var(--acc);background:#102544;padding:3px 9px;border-radius:6px}
+.lvl .impact{font-size:12px;font-weight:700;color:var(--acc2)}
+.lvl h3{margin:0 0 8px;font-size:16px}
+.lvl ul{margin:0;padding-left:18px;color:var(--mut);font-size:13px}
+.lvl li{margin:4px 0}
+.lvl li b{color:var(--txt)}
+.lvl .metric{margin-top:10px;padding:8px 10px;border-radius:8px;background:#0e1730;font-size:12px;color:var(--acc2);border:1px solid #1d355c}
+
+/* timeline */
+.tl{position:relative;padding-left:26px}
+.tl::before{content:"";position:absolute;left:8px;top:8px;bottom:8px;width:2px;background:linear-gradient(var(--acc),var(--acc2),var(--purple))}
+.ev{position:relative;margin-bottom:16px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:14px 18px}
+.ev::before{content:"";position:absolute;left:-23px;top:20px;width:12px;height:12px;border-radius:50%;background:var(--acc);border:2px solid var(--bg)}
+.ev.g::before{background:var(--acc2)} .ev.p::before{background:var(--purple)} .ev.w::before{background:var(--warn)}
+.ev .hd{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.ev .st{font-weight:700;font-size:15px}
+.ev .num{font-size:13px;color:var(--acc2);font-weight:700}
+.ev p{margin:6px 0 0;color:var(--mut);font-size:13px}
+.ev .chips{margin-top:8px}
+
+svg{width:100%;height:auto;display:block}
+.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--mut);margin-top:8px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:9px 10px;border-bottom:1px solid var(--line);text-align:left}
+th{color:var(--mut);font-weight:600;font-size:12px}
+td.r,th.r{text-align:right;font-variant-numeric:tabular-nums}
+tr:hover td{background:#172344}
+.up{color:var(--acc2);font-weight:700} .down{color:var(--bad);font-weight:700}
+
+.warnbox{background:linear-gradient(135deg,#2c1b26,#1b1a33);border:1px solid #7a3b4a;border-radius:14px;padding:18px 22px;margin-bottom:18px}
+.warnbox h3{margin:0 0 6px;color:var(--bad);font-size:16px}
+.warnbox p{margin:4px 0;color:#e6c6cc;font-size:13px}
+.mono{font-family:"Cascadia Code",Consolas,monospace}
+.hide{display:none}
+.foot{color:var(--mut);font-size:12px;text-align:center;margin-top:34px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>EdgeIn-Omni-2B · <span>DAYU210 自研 Runtime 优化全景</span></h1>
+  <div class="sub">RK3588S · OpenHarmony · RKNPU 0.9.8 · W8A8 96 子图 + CPU/NEON 混合执行 · 基线提交 <span class="mono">280f012</span> → 最新 <span class="mono">23b056e</span></div>
+
+  <div class="kpis">
+    <div class="kpi g"><div class="lbl">最佳实测吞吐（M=256 prefill）</div><div class="val">132.7 tok/s</div><div class="note">1929.4 ms / 256 token · 较 RKLLM 89.5 快 48%</div></div>
+    <div class="kpi"><div class="lbl">批量收益（公平对照）</div><div class="val">+23.4%</div><div class="note">M=256 128.5 vs 64×4 104.1 tok/s</div></div>
+    <div class="kpi p"><div class="lbl">CPU / NPU 耗时占比</div><div class="val">49% / 51%</div><div class="note">已基本均衡，单点优化收益收窄</div></div>
+    <div class="kpi w"><div class="lbl">精度回归测试</div><div class="val">0 / 395</div><div class="note">E4B_QTEST 半整数/饱和/zp/尾部全覆盖</div></div>
+    <div class="kpi w"><div class="lbl">⚠ 板端 RKNPU 静默损坏</div><div class="val">20–40%</div><div class="note">运行间 cos_final 0.55～0.95 跳变</div></div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-v="levels">按优化层级（重点）</button>
+    <button class="tab" data-v="timeline">E0→E5 时间线</button>
+    <button class="tab" data-v="charts">性能与耗时分解</button>
+    <button class="tab" data-v="stability">精度与稳定性</button>
+  </div>
+
+  <!-- ============ 层级视图 ============ -->
+  <div id="v-levels">
+    <div class="card">
+      <h2>五个优化层级：每一层究竟改了什么</h2>
+      <div class="desc">自底向上：数值与量化 → CPU 内核 → NPU 子图/调度 → 单层与全模型闭环 → 会话与系统。点击卡片可查看该层的代表提交与关键数据。</div>
+      <div class="grid">
+
+        <div class="lvl">
+          <div class="top"><span class="tag">L1 · 数值与量化</span><span class="impact">cos_final 0.55 → 0.94</span></div>
+          <h3>低精度数值正确性</h3>
+          <ul>
+            <li><b>INT8 编解码修正</b>：识别 <span class="mono">AFFINE_ASYMMETRIC</span>，<code>scale</code> 是标量且必须减 <code>zp</code>；漏减时 cosine 0.02～0.68</li>
+            <li><b>舍入内建函数坑</b>：<span class="mono">vrndq_f32</span>/<span class="mono">vcvtq_s32_f32</span> 实为向零截断，系统性 0.5 LSB 偏置经 24 层放大；改用 <span class="mono">vrndaq_f32</span>（ties-away）</li>
+            <li><b>真实激活校准</b>：原始 embedding 校准与 RMSNorm 后激活尺度差 10～80×，cos_x1 0.26 → 0.992</li>
+            <li><b>NaN 修复</b>：<code>eg/inv_eg</code> 替代 <code>exp(a-b)</code> 在深衰减下溢为 <code>0×inf</code>，改回按差值求 <code>fast_exp</code></li>
+            <li><b>QTEST 回归</b>：半整数、INT8 饱和、非零 zp、5 种 scale、79 元素尾部，0/395 失配</li>
+          </ul>
+          <div class="metric">E2b · E4b-M256 · E5 ｜ 精度从不可用恢复到可对照 PyTorch</div>
+        </div>
+
+        <div class="lvl">
+          <div class="top"><span class="tag">L2 · CPU 内核</span><span class="impact">GDN 40.1 → 39.4 ms/层</span></div>
+          <h3>NEON 向量化与状态递推</h3>
+          <ul>
+            <li><b>NEON 激活函数</b>：<code>exp2/sigmoid/silu</code> 5 次多项式 + 2 步 Newton；MLP SiLU 7.25→2.20 ms（3.97×）</li>
+            <li><b>conv1d 权重预转置</b> <span class="mono">[c4*4+tap]</span> + 4 宽 <code>vfmaq_f32</code></li>
+            <li><b>chunk delta rule 循环换序</b>：j 外层 + d 内层连续 FMA，<code>vaddvq_f32</code> 横向求和</li>
+            <li><b>精确跨 chunk 状态递推</b>：按 <span class="mono">torch_chunk_gated_delta_rule</span> 实现 <code>k_cumdecay / v_new / attn_inter / S_new</code>，逐 chunk core_pre cos=0.9993～0.9997，M=256 cos_final 0.836→0.94</li>
+            <li><b>GdnScratch 复用</b>：消除每 chunk 7 次 malloc（504 次/run）</li>
+            <li><b>eg[t] 预计算</b>：消除 kcd 中 13 万次重复 <code>expf</code>；A_raw/QK 显式 NEON 点积</li>
+            <li><b>SDPA 显式 NEON</b>：QK 点积 / PV 累加 + 栈上 <code>scores</code></li>
+            <li><b>RMSNorm+INT8 量化融合</b>：<code>rmsnorm_quant8</code> 一遍完成，省 float 中间缓冲，quant 93.1→61.9 ms（-33.5%）</li>
+          </ul>
+          <div class="metric">E3 · E3b · E4b-M256 · E5 ｜ M=256 总耗时 1987→1929 ms</div>
+        </div>
+
+        <div class="lvl">
+          <div class="top"><span class="tag">L3 · NPU 子图与调度</span><span class="impact">NPU 吞吐 +41%（探针）</span></div>
+          <h3>W8A8 子图与批量 prefill</h3>
+          <ul>
+            <li><b>96 个 W8A8 RKNN 子图</b>（24 层 × 4），共 1.4 GB，chunge 6 进程并行 2 分钟导出</li>
+            <li><b>多输出独立内存</b>：逐 output <code>query + create_mem + set_io_mem</code>，不假设连续</li>
+            <li><b>FP16 输出 half2f 解码</b>：漏掉会把位模式读成 1e36 垃圾</li>
+            <li><b>批量 prefill M=64→128→256</b>：固定同一 256 token 输入、全状态连续、纯计算口径下 <b>256×1 128.5 tok/s &gt; 64×4 104.1</b>（+23.4%）</li>
+            <li><b>三组核心掩码</b>：<span class="mono">RKNN_NPU_CORE_0_1_2</span> 三核全开</li>
+          </ul>
+          <div class="metric">E2b · E4b · E4b-M ｜ 单 GEMM 0.964 TOPS，整模型 0.62～0.90 TOPS</div>
+        </div>
+
+        <div class="lvl">
+          <div class="top"><span class="tag">L4 · 单层与全模型闭环</span><span class="impact">102.4 → 128.5 tok/s</span></div>
+          <h3>精确复现 Thinker 24 层</h3>
+          <ul>
+            <li><b>18 层 linear_attention</b>：RMSNorm → NPU attn_in → CPU GDN → NPU attn_out → 残差 → RMSNorm → NPU mlp_up → SiLU → NPU mlp_down → 残差</li>
+            <li><b>6 层 full_attention</b>：per-head <code>[q(256),gate(256)]×8</code>、q_norm/k_norm、RoPE(<code>theta=1e7, partial=0.25</code>)、GQA causal SDPA(h//4)、gate 门控</li>
+            <li><b>模型结构坑</b>：<span class="mono">Qwen3_5RMSNorm</span> 是 <code>norm(x)*(1+w)</code>；causal mask 需布尔索引设严格上三角；<code>eager_attention_forward</code> 内部已 transpose</li>
+            <li><b>24 层串通</b> + <code>lm_head</code> tied embedding 验证（logits cos 0.977、top1 42/64）</li>
+          </ul>
+          <div class="metric">E4 · E4c · E4b ｜ FP16 逐段 cos=1.000000，W8A8 cos_final≈0.94</div>
+        </div>
+
+        <div class="lvl">
+          <div class="top"><span class="tag">L5 · 会话与系统层</span><span class="impact">计时口径 +23% 修正</span></div>
+          <h3>从实验程序到推理引擎</h3>
+          <ul>
+            <li><b>verify / bench / profile 三模式</b>：参考文件读取、cosine、dump 全部移出纯计算计时区；修复 <code>down</code> 阶段计时污染；warmup + 3 次中位数/P95</li>
+            <li><b>持久化 Session</b>：18 层 <code>gdn_state[H][D][D]</code> + <code>conv_hist[3][QKV]</code>；6 层 <code>k_cache/v_cache[MAXSEQ][HKV][HD]</code> + <code>kv_len</code>；全局 RoPE 位置偏移</li>
+            <li><b>零状态首块快速路径</b>：<code>prev_state==0</code> 跳过 <code>v_prime / attn_inter</code>，M=64 attn_kernel 28→6.07 ms</li>
+            <li><b>分类 profile</b>：<code>quant / NPU / dequant</code> + 8 阶段 + GDN/SDPA 分类耗时</li>
+            <li><b>公平对照方法学</b>：固定输入与状态语义，纠正「M=64 最优」和「M=256 无收益」两次误判</li>
+            <li><b>CPU/NPU 重叠可行性</b>：单序列依赖链严格串行，无法重叠；需 batch&gt;1 或双流推测执行</li>
+          </ul>
+          <div class="metric">E4b.1 · E4b.2 · E5 ｜ 为 E5.1 LM Head / M=1 Decode 打下基础</div>
+        </div>
+
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 时间线 ============ -->
+  <div id="v-timeline" class="hide">
+    <div class="card">
+      <h2>E0 → E5 优化时间线</h2>
+      <div class="desc">绿色为吞吐量/精度关键突破，紫色为方法学修正，橙色为当前阻塞项。注意区分「单层外推」与「24 层实测」。</div>
+      <div class="tl">
+        <div class="ev"><div class="hd"><span class="st">E0 / E1 · 基线与微基准</span><span class="num">RKLLM 89.5 tok/s · 单 GEMM 0.964 TOPS</span></div>
+          <p>RKNN MatMul M=64/128/256 W8A8 0.673 / 0.803 / 0.964 TOPS（FP16 峰值 0.403）；Qwen2.5-1.5B 225 tok/s vs Thinker 89.5 tok/s；定位 P0-D 为 RKLLM/RKNPU 0.9.8 运行时 bug。</p>
+          <div class="chips"><span class="badge info">方法学基线</span></div></div>
+        <div class="ev"><div class="hd"><span class="st">E2a · FP16 单层 GEMM 闭环</span><span class="num">35.19 ms/层 → 外推 81 tok/s</span></div>
+          <p>第 0 层 8 个 GEMM 导出 4 个 FP16 子图，数值逐项对齐 PyTorch；得出「自研提速空间有限」的悲观初判。</p>
+          <div class="chips"><span class="badge info">单层闭环</span></div></div>
+        <div class="ev g"><div class="hd"><span class="st">E2b · W8A8 + OpenMP/NEON SiLU</span><span class="num">14.62 ms/层 → 外推 182 tok/s（2.41×）</span></div>
+          <p>真实激活校准、INT8 scale/zp 编解码修正、OpenMP 池化 + NEON SiLU；推翻 E2a 判断，自研提速成立。</p>
+          <div class="chips"><span class="badge ok">关键突破</span><span class="badge info">cos 0.974~0.9999</span></div></div>
+        <div class="ev g"><div class="hd"><span class="st">E3 · GatedDeltaNet CPU 实现</span><span class="num">cosine = 1.000000</span></div>
+          <p>conv1d+SiLU、l2norm、beta/g 门控、cumsum decay、chunk delta rule（严格下三角 + WY 递推 + eye）、RMSNormGated；修正 eye 位置与上三角清零。</p>
+          <div class="chips"><span class="badge ok">精确复现</span></div></div>
+        <div class="ev g"><div class="hd"><span class="st">E4 / E4c · 两类单层完整闭环</span><span class="num">linear cos 0.981 · full cos 0.990</span></div>
+          <p>修 RMSNorm <code>*(1+w)</code>、FP16 <code>half2f</code>、真实中间激活校准、q_proj per-head 交错、causal mask 写法、RoPE 参数。</p>
+          <div class="chips"><span class="badge ok">两类层全打通</span></div></div>
+        <div class="ev g"><div class="hd"><span class="st">E4b · 24 层完整前向</span><span class="num">96 个 RKNN / 1.4 GB · ~97 tok/s</span></div>
+          <p>批量校准 + 6 进程并行导出 + 板端 24 层串通；首次超过 RKLLM 89.5 tok/s；单 tar 经 hdc 推送替代 250+ 次调用。</p>
+          <div class="chips"><span class="badge ok">24 层贯通</span><span class="badge info">cos_final 0.941</span></div></div>
+        <div class="ev g"><div class="hd"><span class="st">E3b · NEON 激活 + chunk 循环换序</span><span class="num">624.7 ms / 102.4 tok/s（-15.4%）</span></div>
+          <p>NEON exp2/sigmoid/silu、conv 权重预转置、vt/core 循环换序、vaddvq_f32；GDN 6.41→5.18 ms，SiLU 1.54→0.77 ms。</p>
+          <div class="chips"><span class="badge ok">CPU 内核提速</span></div></div>
+        <div class="ev p"><div class="hd"><span class="st">E4b-M256 · 精确状态递推 + 舍入修正</span><span class="num">cos_final 0.55 → 0.94</span></div>
+          <p>跨 chunk 状态递推正确（core_pre cos 0.9993～0.9997）；定位 <code>vrndq_f32</code> 截断坑；NEON INT8 编解码；QTEST 0/395。</p>
+          <div class="chips"><span class="badge info">方法学修正</span><span class="badge ok">数值回归</span></div></div>
+        <div class="ev p"><div class="hd"><span class="st">E4b.1 / E4b.2 · 计时修正 + 持久会话 + 公平对照</span><span class="num">M=256 128.5 tok/s &gt; 64×4 104.1</span></div>
+          <p>verify/bench/profile 分离计时、Session 持久化 GDN/Conv/KV/RoPE；纠正「M=64 最优」误判，批量收益 +23.4%；CPU/NPU 各占约 50%。</p>
+          <div class="chips"><span class="badge info">口径修正</span><span class="badge ok">公平对照</span></div></div>
+        <div class="ev g"><div class="hd"><span class="st">E5 · CPU 侧优化</span><span class="num">1929.4 ms / 132.7 tok/s（+3.0%）</span></div>
+          <p>GdnScratch、GDN/SDPA 显式 NEON、eg 预计算、RMSNorm+INT8 量化融合（quant -33.5%）；CPU/NPU 重叠确认单流不可行。</p>
+          <div class="chips"><span class="badge ok">当前最优</span></div></div>
+        <div class="ev w"><div class="hd"><span class="st">⚠ 发现：RKNPU 0.9.8 静默数值损坏</span><span class="num">20–40% 运行异常</span></div>
+          <p>同一二进制连跑 5 次 cos_final 0.55～0.95 跳变，280f012 基线亦复现；与 P0-D <code>failed to submit!</code> 同源，单次精度不可信。</p>
+          <div class="chips"><span class="badge bad">当前阻塞</span></div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 图表 ============ -->
+  <div id="v-charts" class="hide">
+    <div class="card">
+      <h2>吞吐演进（tok/s）</h2>
+      <div class="desc">蓝色为 24 层实测，橙色为单层外推（不可直接对比），虚线为 RKLLM Thinker 基线 89.5 tok/s。</div>
+      <svg viewBox="0 0 900 300" role="img" aria-label="吞吐演进柱状图">
+        <line x1="60" y1="250" x2="880" y2="250" stroke="#2b3a63" stroke-width="1.5"/>
+        <line x1="60" y1="50" x2="880" y2="50" stroke="#2b3a63" stroke-dasharray="4 4" opacity=".6"/>
+        <line x1="60" y1="150" x2="880" y2="150" stroke="#2b3a63" stroke-dasharray="4 4" opacity=".4"/>
+        <line x1="60" y1="108" x2="880" y2="108" stroke="#ffb84d" stroke-dasharray="7 5" stroke-width="1.5"/>
+        <text x="866" y="102" fill="#ffb84d" font-size="11" text-anchor="end">RKLLM 89.5</text>
+        <text x="52" y="254" fill="#9fb0d4" font-size="11" text-anchor="end">0</text>
+        <text x="52" y="154" fill="#9fb0d4" font-size="11" text-anchor="end">100</text>
+        <text x="52" y="54" fill="#9fb0d4" font-size="11" text-anchor="end">200</text>
+        <!-- bars: scale 1 tok/s = 1 px, baseline y=250 -->
+        <g fill="#4ea8ff">
+          <rect x="85"  y="153" width="62" height="97"  rx="5"/><text x="116" y="146" fill="#e8eefc" font-size="12" text-anchor="middle">97</text>
+          <rect x="195" y="147.6" width="62" height="102.4" rx="5"/><text x="226" y="140" fill="#e8eefc" font-size="12" text-anchor="middle">102.4</text>
+          <rect x="305" y="150" width="62" height="100" rx="5"/><text x="336" y="143" fill="#e8eefc" font-size="12" text-anchor="middle">100</text>
+          <rect x="415" y="121.5" width="62" height="128.5" rx="5"/><text x="446" y="114" fill="#38d39f" font-size="12" text-anchor="middle">128.5</text>
+          <rect x="525" y="117.3" width="62" height="132.7" rx="5"/><text x="556" y="110" fill="#38d39f" font-size="12" font-weight="700" text-anchor="middle">132.7</text>
+        </g>
+        <g fill="#ffb84d" opacity=".85">
+          <rect x="655" y="169" width="62" height="81" rx="5"/><text x="686" y="162" fill="#ffb84d" font-size="12" text-anchor="middle">81*</text>
+          <rect x="765" y="68" width="62" height="182" rx="5"/><text x="796" y="61" fill="#ffb84d" font-size="12" text-anchor="middle">182*</text>
+        </g>
+        <g fill="#9fb0d4" font-size="11" text-anchor="middle">
+          <text x="116" y="270">E4b</text><text x="226" y="270">E3b</text><text x="336" y="270">M256初版</text>
+          <text x="446" y="270">公平对照</text><text x="556" y="270">E5 CPU优化</text>
+          <text x="686" y="270">E2a*</text><text x="796" y="270">E2b*</text>
+        </g>
+      </svg>
+      <div class="legend"><span><i style="background:#4ea8ff"></i>24 层实测</span><span><i style="background:#38d39f"></i>当前最优</span><span><i style="background:#ffb84d"></i>*单层 GEMM 线性外推</span></div>
+    </div>
+
+    <div class="card">
+      <h2>M=256 耗时分解（1929.4 ms / 256 token）</h2>
+      <div class="desc">CPU 与 NPU 已接近各半；GDN 状态递推是当前最大单项 CPU 热点。</div>
+      <svg viewBox="0 0 900 190" role="img" aria-label="M=256 耗时分解堆叠条">
+        <rect x="20" y="40" width="860" height="52" rx="8" fill="#1a2543"/>
+        <rect x="20" y="40" width="435" height="52" rx="8" fill="#4ea8ff"/>
+        <rect x="455" y="40" width="317" height="52" fill="#38d39f"/>
+        <rect x="772" y="40" width="72" height="52" fill="#b48cff"/>
+        <rect x="844" y="40" width="36" height="52" rx="8" fill="#ffb84d"/>
+        <g font-size="12" fill="#07142b" font-weight="700" text-anchor="middle">
+          <text x="237" y="72">NPU GEMM 1005 ms · 50.6%</text>
+          <text x="613" y="72">GDN 710 ms · 36.8%</text>
+        </g>
+        <g font-size="11" fill="#07142b" font-weight="700" text-anchor="middle">
+          <text x="808" y="72">SDPA</text><text x="862" y="72">其他</text>
+        </g>
+        <g fill="#9fb0d4" font-size="11">
+          <text x="20" y="118">其中 quant 61.9 ms + 纯 NPU 768 ms + dequant 127.2 ms（融合 Norm/Quant 后 quant -33.5%）</text>
+          <text x="20" y="140">full_sdpa 26.87 ms/层 ×6 = 161 ms（8.3%）· GDN 39.45 ms/层 ×18 = 710 ms（36.8%）</text>
+          <text x="20" y="162">SiLU / RMSNorm / 残差 ≈ 86 ms（4.4%）· NPU 折算 0.62～0.90 TOPS ≈ RK3588 峰值 10～15%</text>
+        </g>
+      </svg>
+    </div>
+
+    <div class="card">
+      <h2>公平批量对照（同一段 256 token，全状态连续，纯计算）</h2>
+      <div class="desc">证明 M=256 最优，纠正此前两次误判。数据来自 warmup + 3 次中位数。</div>
+      <table>
+        <tr><th>配置</th><th>执行方式</th><th class="r">中位数耗时</th><th class="r">吞吐</th><th class="r">avg_cos</th><th>说明</th></tr>
+        <tr><td class="mono">fair64</td><td>64 × 4</td><td class="r">2459.6 ms</td><td class="r">104.1 tok/s</td><td class="r">0.9487</td><td>每块独立态基线</td></tr>
+        <tr><td class="mono">fair128</td><td>128 × 2</td><td class="r">2152.1 ms</td><td class="r">119.0 tok/s</td><td class="r">0.9241</td><td>首块校准尺度偏低</td></tr>
+        <tr><td class="mono">fair256</td><td>256 × 1</td><td class="r">1991.5 ms</td><td class="r up">128.5 tok/s</td><td class="r">0.9444</td><td><b>最优，比 64×4 快 23.4%</b></td></tr>
+        <tr><td class="mono">E5 NEW</td><td>256 × 1</td><td class="r up">1929.4 ms</td><td class="r up">132.7 tok/s</td><td class="r">多跑中位数 ~0.94</td><td>CPU 侧优化后再 +3.0%</td></tr>
+      </table>
+    </div>
+  </div>
+
+  <!-- ============ 精度与稳定性 ============ -->
+  <div id="v-stability" class="hide">
+    <div class="warnbox">
+      <h3>⚠ 当前阻塞：RKNPU 0.9.8 间歇性静默数值损坏</h3>
+      <p>同一二进制连续 5 次运行 <span class="mono">M=64 verify</span>，<span class="mono">cos_final</span> 在 0.55～0.95 间跳变；约 20%～40% 的运行静默返回错误数值，不报错、与代码版本及全加载/lazy 模式无关，最早的 <span class="mono">280f012</span> 基线即已复现，与 P0-D 的 <span class="mono">E RKNN: failed to submit!</span> 同源。</p>
+      <p><b>影响</b>：单次精度数字不可信；扩展 lm_head / 自回归前需先升级驱动、或加双跑一致性校验与失败重试、或检查供电/DDR 稳定性。</p>
+    </div>
+    <div class="card">
+      <h2>5 次连续运行 cos_final 对照</h2>
+      <div class="desc">所有版本均出现偶发崩坏，证明是板端驱动/硬件层问题而非某次代码改动。</div>
+      <table>
+        <tr><th>二进制</th><th class="r">Run1</th><th class="r">Run2</th><th class="r">Run3</th><th class="r">Run4</th><th class="r">Run5</th></tr>
+        <tr><td class="mono">280f012（基线）</td><td class="r">0.942</td><td class="r down">0.547</td><td class="r">0.911</td><td class="r">0.910</td><td class="r down">0.755</td></tr>
+        <tr><td class="mono">527987a（会话 OLD）</td><td class="r">0.945</td><td class="r down">0.855</td><td class="r">0.930</td><td class="r">0.946</td><td class="r">0.944</td></tr>
+        <tr><td class="mono">91bbc9b（E5 NEW）</td><td class="r">0.895</td><td class="r">0.935</td><td class="r">0.887</td><td class="r">0.871</td><td class="r">0.896</td></tr>
+        <tr><td class="mono">91bbc9b lazy</td><td class="r">0.839</td><td class="r">0.885</td><td class="r down">0.657</td><td class="r">0.920</td><td class="r">0.944</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <h2>精度里程碑（正常运行时）</h2>
+      <table>
+        <tr><th>阶段</th><th>指标</th><th>值</th></tr>
+        <tr><td>E3 GDN 单层</td><td>cosine vs PyTorch</td><td class="up">1.000000</td></tr>
+        <tr><td>E4 linear 单层</td><td>FP16 / W8A8 cos_out</td><td>1.000000 / 0.981074</td></tr>
+        <tr><td>E4c full 单层</td><td>W8A8 cos_out</td><td>0.990306</td></tr>
+        <tr><td>E4b 24 层</td><td>cos_final · logits cos · top1</td><td>0.941 · 0.977 · 42/64</td></tr>
+        <tr><td>E4b-M256 状态递推</td><td>逐 chunk core_pre cos</td><td class="up">0.9993～0.9997</td></tr>
+        <tr><td>E5 QTEST</td><td>INT8 量化一致性</td><td class="up">0/395 失配</td></tr>
+      </table>
+    </div>
+  </div>
+
+  <div class="foot">数据源：docs/e2b-w8a8-results.md · e3-gdn-cpu.md · e4-layer-loop.md · e4c-fullattn.md · e4b-full-model.md · e3b-neon.md · e4b-m256-result.md · e4b2-session-benchmark.md · e5-session-profile.md · e5-cpu-opt-and-instability.md ｜ GitHub 23b056e</div>
+</div>
+<script>
+document.querySelectorAll('.tab').forEach(function(b){
+  b.addEventListener('click',function(){
+    document.querySelectorAll('.tab').forEach(function(x){x.classList.remove('active')});
+    b.classList.add('active');
+    document.querySelectorAll('[id^="v-"]').forEach(function(v){v.classList.add('hide')});
+    document.getElementById('v-'+b.dataset.v).classList.remove('hide');
+  });
+});
+</script>
+</body>
+</html>
