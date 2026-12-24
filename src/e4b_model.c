@@ -26,6 +26,7 @@
 
 static int g_dbg = 0, g_cur_layer = 0, g_qnt_checked = 0;
 static int g_mode = 0;  // 0=verify, 1=bench, 2=profile
+static int g_core0 = 0;
 static double g_quant_ms = 0, g_npu_ms = 0, g_dequant_ms = 0;
 #define MAXSEQ 1024
 static const char *g_dir = ".";
@@ -168,7 +169,7 @@ typedef struct {
 static int rk_load(RK *r, const char *path, size_t in_elems, const size_t *out_elems, int n_out) {
     memset(r, 0, sizeof(*r));
     if (rknn_init(&r->ctx, (void *)path, 0, 0, NULL) < 0) { printf("rknn_init fail %s\n", path); return 1; }
-    rknn_set_core_mask(r->ctx, RKNN_NPU_CORE_0_1_2);
+    rknn_set_core_mask(r->ctx, g_core0 ? RKNN_NPU_CORE_0 : RKNN_NPU_CORE_0_1_2);
     memset(&r->ia, 0, sizeof(r->ia)); r->ia.index = 0;
     rknn_query(r->ctx, RKNN_QUERY_INPUT_ATTR, &r->ia, sizeof(r->ia));
     r->isz = in_elems * (r->ia.type == RKNN_TENSOR_INT8 ? 1 : (r->ia.type == RKNN_TENSOR_FLOAT16 ? 2 : sizeof(float)));
@@ -724,6 +725,7 @@ int main(int argc, char **argv) {
     else g_mode = 0;
     if (total < M || total % M != 0 || total > MAXSEQ) { printf("bad M/total\n"); return 1; }
     g_dbg = (getenv("E4B_DBG") != NULL);
+    g_core0 = (getenv("E4B_CORE0") != NULL);
     if (getenv("E4B_QTEST")) {
         int f = quant_selftest();
         printf("QUANT-REGRESSION %s (mismatches=%d/395)\n", f ? "FAIL" : "PASS", f);
