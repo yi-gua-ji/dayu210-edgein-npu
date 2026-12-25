@@ -50,7 +50,19 @@ Both 1-LSB and large single-element corruptions occur.
 3. Does the probe require additional cache synchronization or stride handling beyond the three IO modes tested?
 4. Which ARM64 runtime/driver combination or diagnostic traces do you recommend to isolate both the single-element corruption and the multi-core `failed to submit` symptom?
 
+## User-space runtime cross-validation (driver held at 0.9.8)
+
+We tested three official `librknnrt.so` releases from `airockchip/rknn-toolkit2` (Linux aarch64), each via `--library-path` in an isolated directory; iteration-0 CRC was byte-identical across all three (`9d2fe055` / `dd6d14f7`), confirming model compatibility:
+
+| version | SHA-256 (first 12) | M=1 CORE_0 | M=1 CORE_0_1 | M=1 CORE_0_1_2 | M=256 CORE_0 |
+|---|---|---:|---:|---:|---:|
+| 2.3.0 | `73993ed4b440` | 0/1000 | 14/1000 (max signed 255) | 64/1000 (215) | 1/1000 (9) |
+| 2.3.2 | `d31fc19c85b8` | 1/1000 (119) | 10/1000 (119) | `failed to submit` at it=0 | 1/1000 (1) |
+| 2.5.0 | `4b6cc575bedf` | 4/1000 (119) | 16/1000 (151) | 59/1000 (168) | 8/1000 (180) |
+
+The latest 2.5.0 (which lists dma-buf/fd and internal memory-reuse runtime fixes) did **not** eliminate the single-element corruption; it did not trigger `failed to submit` within 1000 iterations, but single-core error rates increased. See `docs/e7-1-2-runtime-version-matrix.md` for the full matrix.
+
 ## Notes
 
 - Signed error magnitudes are now measured directly; earlier "Δ=254" figures were unsigned byte differences and should not be read as near-full-scale signed errors.
-- Independent clean-boot reproduction for each core mask and cross-validation with another user-space `librknnrt.so` version are still pending.
+- Independent clean-boot reproduction for each core mask is still pending. The cross-version results above suggest the remaining numeric corruption is in the kernel driver / concurrent scheduling path rather than a single user-space runtime build.
