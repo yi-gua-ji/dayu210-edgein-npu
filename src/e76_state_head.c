@@ -107,6 +107,7 @@ static void sh_forward(const StateHead *m,const float *feats,int playing,int sin
     dec_linear(ln2,m->out1_w,m->out1_b,out,SD,8);
 }
 
+#ifdef E76_STANDALONE
 int main(int argc,char**argv){
     if(argc<3){printf("usage: %s <state_weights> <audio_embed.bin> [state_out.bin]\n",argv[0]);return 1;}
     StateHead sh; if(sh_load(&sh,argv[1]))return 1;
@@ -129,3 +130,4 @@ int main(int argc,char**argv){
     }
     return 0;
 }
+#endif

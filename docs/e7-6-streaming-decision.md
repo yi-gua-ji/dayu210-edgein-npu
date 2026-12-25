@@ -39,14 +39,31 @@ mel_voice0.bin (128×400 f32)
 
 优化方向：短窗口声学编码、增量 Mel 提取、历史特征缓存、声学编码与 Thinker 的 NPU 争用调度。
 
-## 三、仍待实现（E7.6 后续）
+## 三、E7.6 PC 侧实时流与板端常驻服务（已完成联调）
 
-1. **实时麦克风环形缓冲 + 流式帧输入**：PC 侧 16 kHz 采集 → `MicrophoneRing`（`frame_ms=160`, `state_frames=24`, 窗口 3.84 s）→ 增量 Mel → 板端 NPU 编码；
-2. **真实三个时间点隐藏态**：替换当前相邻 token 近似，按 `candidate_hidden` 的 suffix / last_audio / first_audio 语义在层 8/10/12 采集；
-3. **PC TTS 播放状态协议**：`PLAYBACK_START` / `PLAYBACK_STOP` / `PLAYBACK_PROGRESS` → `E7_DEC_PLAYBACK`，验证语义打断与回声抑制；
-4. **声学前端加速**：343 ms 编码压到 ≤150 ms 以支持 500 ms 更新周期。
+- `src/e76_pc_duplex.py`（PC）：`MicrophoneRing`（16 kHz / 160 ms / 24 帧状态窗 / 96 帧容量）、Whisper 兼容增量 Mel（`scipy` + numpy，无需 librosa/torchaudio）、`DuplexClient` TCP 协议；`--selftest` 与官方 `WhisperFeatureExtractor` **cos=0.9999707**；支持 `--simulate` 与 `--live`（`sounddevice` 实时麦克风）。
+- `src/e76_duplex_server.c`（板端常驻 TCP 9000，经 `hdc fport tcp:9000 tcp:9000` 转发）：复用 `e76_state_head.c` 的 StateHead 与 `e73_decision.h` 的 DecisionHead，协议：
+  - `AUDIO <nbytes>\n<400×128 f32 mel>` → `STATE <8 floats>`（NPU 48 向量 → C StateHead）
+  - `PLAYBACK_START` / `PLAYBACK_STOP` → `PLAYBACK <0|1>`
+  - `DECIDE` → `DECISION <action> <p0>,<p1>,<p2>`
+- **真实三时间点隐藏态采集**：服务端按声学 `speaking` 概率（`pr[1]+pr[3]+pr[4] ≥ 0.3`）驱动候选位置——`suffix` 为当前步、`last_audio` 为最近发声步、`first_audio` 为当前语音段起点，从 E6 隐藏态流按层 `[8,10,12]` 采集，替代相邻 token 近似；并接入 `minimum_answer=0.548` 与 `playing` 分支。
+- **端到端 4 轮联调结果**（`--simulate`，PC → hdc fport → 板端）：
 
-## 四、代码与产物
+| 轮次 | 声学概率前 3 项 (silence/speaking/end) | playback | DECISION |
+|---:|---|---:|---|
+| 0 | 0.780 / 0.015 / 0.160 | 0 | `ignore` [0.312, 0.280, 0.409] |
+| 1 | 0.790 / 0.015 / 0.148 | 0 | `ignore` [0.322, 0.310, 0.368] |
+| 2 | 0.781 / 0.015 / 0.157 | 1 | `ignore` [0.343, 0.298, 0.359] |
+| 3 | 0.887 / 0.011 / 0.011 | 1 | `answer` [0.523, 0.258, 0.219] |
+
+## 四、剩余工作
+
+1. **隐藏态流接入常驻服务**：当前 `feat_stream` 来自 `e6_feat.bin`（板端真实隐藏态循环回放），下一步把 24 层自研 Runtime 的层循环隐藏态通过共享内存/管道实时喂给 `e76_duplex_server`；
+2. **声学前端加速**：343 ms 编码压到 ≤150 ms 以支持 500 ms 更新周期（短窗口编码、增量 Mel、历史特征缓存、NPU 优先级调度）；
+3. **PC TTS 联动**：由 PC 侧根据 `DECISION` 控制真实 TTS 播放/打断，并回传 `PLAYBACK_START/STOP`；
+4. 持续跟进 RKNPU 数值漂移（E7.1.1）。
+
+## 五、代码与产物
 
 - `src/e76_state_audio_export.py`、`src/e76_state_audio_probe.c`、`src/e76_state_head_export.py`、`src/e76_state_head.c`；
 - `src/e5_autoregressive.c`：`E7_DEC_PLAYBACK`、`E7_DEC_STATE_FILE`；
