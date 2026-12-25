@@ -6,6 +6,7 @@
 #include <math.h>
 #include <time.h>
 #include <omp.h>
+#include <pthread.h>
 #include <arm_neon.h>
 #include "rknn_api.h"
 
@@ -31,6 +32,7 @@ static int g_dbg = 0, g_cur_layer = 0, g_qnt_checked = 0;
 static int g_mode = 0;  // 0=verify, 1=bench, 2=profile
 static int g_core0 = 0;
 static double g_quant_ms = 0, g_npu_ms = 0, g_dequant_ms = 0;
+static pthread_mutex_t g_npu_mu = PTHREAD_MUTEX_INITIALIZER;
 #define MAXSEQ 1024
 static const char *g_dir = ".";
 static char g_rknn_path[640];
@@ -195,6 +197,7 @@ static int rk_load(RK *r, const char *path, size_t in_elems, const size_t *out_e
     return 0;
 }
 static void rk_run(RK *r, const float *in) {
+    pthread_mutex_lock(&g_npu_mu);
     double t0 = now_ms();
     if (r->ia.type == RKNN_TENSOR_INT8) {
         float sc = qnt_scale(&r->ia);
@@ -222,6 +225,7 @@ static void rk_run(RK *r, const float *in) {
     g_quant_ms += t1 - t0;
     g_npu_ms += t2 - t1;
     g_dequant_ms += now_ms() - t2;
+    pthread_mutex_unlock(&g_npu_mu);
 }
 
 // E5.1: 32-shard tied LM Head (248320x2048) W8A8
@@ -247,6 +251,7 @@ static double lm_head_run(const char *dir, const float *h, int M, int verify) {
     double t0 = now_ms(), t_quant = 0, t_npu = 0;
     for (int k = 0; k < LMHEAD_SPLIT; k++) {
         RK *r = &g_lm[k];
+        pthread_mutex_lock(&g_npu_mu);
         double q0 = now_ms();
         if (r->ia.type == RKNN_TENSOR_INT8) {
             float sc = qnt_scale(&r->ia);
@@ -260,6 +265,7 @@ static double lm_head_run(const char *dir, const float *h, int M, int verify) {
         double n0 = now_ms();
         rknn_run(r->ctx, NULL);
         t_npu += now_ms() - n0;
+        pthread_mutex_unlock(&g_npu_mu);
     }
     double dt = now_ms() - t0;
     if (verify) {
@@ -655,6 +661,7 @@ static void full_attn_kernel(const float *qp, const float *kp, const float *vp,
 
 typedef struct {
     RK qkv, o, mu, md;
+    RK *qkv2, *o2, *mu2, *md2;  // second independent RKNN context set for dual-stream
     float *w_in, *w_post, *w_gdn_norm, *w_Alog, *w_dtb, *w_conv, *w_qnorm, *w_knorm;
     int full;
 } Layer;
@@ -705,7 +712,7 @@ static void forward_chunk(Layer *L, Session *S, const float *x_in, float *h, flo
                           float *h2, float *act, float *ao, float *ao_g,
                           float *x_buf, float *x_alt,
                           float *w_final, const float *cos_t, const float *sin_t,
-                          int off, int M, int lazy, double stage[10],
+                          int off, int M, int lazy, int sid, double stage[10],
                           const float * const *refs, double *sum_cos) {
     size_t lin_qkv[4] = {(size_t)M*16, (size_t)M*16, (size_t)M*QKV, (size_t)M*HID};
     size_t full_qkv[3] = {(size_t)M*QDIM, (size_t)M*KVDIM, (size_t)M*KVDIM};
@@ -727,19 +734,24 @@ static void forward_chunk(Layer *L, Session *S, const float *x_in, float *h, flo
             if (rk_load(&L[i].md, RKNN(n), M*FFN, o_out, 1)) exit(1);
         }
         double t0 = now_ms(), ta, tb, tc, td, te, tf, tg;
-        int qkv_fused = (L[i].qkv.ia.type == RKNN_TENSOR_INT8) && !getenv("E4B_NOFUSE");
-        int mu_fused = (L[i].mu.ia.type == RKNN_TENSOR_INT8) && !getenv("E4B_NOFUSE");
-        if (qkv_fused) { rmsnorm_quant8(xc, L[i].w_in, &L[i].qkv, M, HID); ta = now_ms(); rk_run_preq(&L[i].qkv); }
-        else { rmsnorm(xc, L[i].w_in, h, M, HID); ta = now_ms(); rk_run(&L[i].qkv, h); }
+        if (sid >= 0 && getenv("E4B_TRACE")) { printf("S%d L%02d\n", sid, i); fflush(stdout); }
+        RK *rqkv = (sid == 1) ? L[i].qkv2 : &L[i].qkv;
+        RK *ro   = (sid == 1) ? L[i].o2   : &L[i].o;
+        RK *rmu  = (sid == 1) ? L[i].mu2  : &L[i].mu;
+        RK *rmd  = (sid == 1) ? L[i].md2  : &L[i].md;
+        int qkv_fused = (rqkv->ia.type == RKNN_TENSOR_INT8) && !getenv("E4B_NOFUSE");
+        int mu_fused = (rmu->ia.type == RKNN_TENSOR_INT8) && !getenv("E4B_NOFUSE");
+        if (qkv_fused) { pthread_mutex_lock(&g_npu_mu); rmsnorm_quant8(xc, L[i].w_in, rqkv, M, HID); rk_run_preq(rqkv); pthread_mutex_unlock(&g_npu_mu); ta = now_ms(); }
+        else { rmsnorm(xc, L[i].w_in, h, M, HID); ta = now_ms(); rk_run(rqkv, h); }
         tb = now_ms();
         if (L[i].full) {
-            full_attn_kernel(L[i].qkv.out_f[0], L[i].qkv.out_f[1], L[i].qkv.out_f[2],
+            full_attn_kernel(rqkv->out_f[0], rqkv->out_f[1], rqkv->out_f[2],
                              L[i].w_qnorm, L[i].w_knorm, cos_t, sin_t, ao, M,
                              S->k_cache[i], S->v_cache[i], &S->kv_len[i], off);
             #pragma omp parallel for schedule(static)
             for (int t = 0; t < M; t++) {
                 for (int hh = 0; hh < HQ; hh++) {
-                    const float *g = L[i].qkv.out_f[0] + t * QDIM + hh * (HD * 2) + HD;
+                    const float *g = rqkv->out_f[0] + t * QDIM + hh * (HD * 2) + HD;
                     float *dst = ao_g + t * HID + hh * HD;
                     const float *src = ao + t * HID + hh * HD;
                     for (int d = 0; d < HD; d += 4)
@@ -747,28 +759,28 @@ static void forward_chunk(Layer *L, Session *S, const float *x_in, float *h, flo
                 }
             }
             tc = now_ms();
-            rk_run(&L[i].o, ao_g);
+            rk_run(ro, ao_g);
         } else {
-            gdn_kernel(L[i].qkv.out_f[2], L[i].qkv.out_f[3], L[i].qkv.out_f[1], L[i].qkv.out_f[0],
+            gdn_kernel(rqkv->out_f[2], rqkv->out_f[3], rqkv->out_f[1], rqkv->out_f[0],
                        L[i].w_conv, L[i].w_Alog, L[i].w_dtb, L[i].w_gdn_norm, ao, M,
                        S->gdn_state[i], S->conv_hist[i], S->has_state[i], &S->sc);
             S->has_state[i] = 1;
             tc = now_ms();
-            rk_run(&L[i].o, ao);
+            rk_run(ro, ao);
         }
         td = now_ms();
-        for (int j = 0; j < M*HID; j++) x1[j] = xc[j] + L[i].o.out_f[0][j];
-        if (mu_fused) { rmsnorm_quant8(x1, L[i].w_post, &L[i].mu, M, HID); te = now_ms(); rk_run_preq(&L[i].mu); }
-        else { rmsnorm(x1, L[i].w_post, h2, M, HID); te = now_ms(); rk_run(&L[i].mu, h2); }
+        for (int j = 0; j < M*HID; j++) x1[j] = xc[j] + ro->out_f[0][j];
+        if (mu_fused) { pthread_mutex_lock(&g_npu_mu); rmsnorm_quant8(x1, L[i].w_post, rmu, M, HID); rk_run_preq(rmu); pthread_mutex_unlock(&g_npu_mu); te = now_ms(); }
+        else { rmsnorm(x1, L[i].w_post, h2, M, HID); te = now_ms(); rk_run(rmu, h2); }
         tf = now_ms();
         #pragma omp parallel for schedule(static)
         for (int j = 0; j < M*FFN; j += 4)
-            vst1q_f32(act + j, vmulq_f32(vsilu_fast(vld1q_f32(L[i].mu.out_f[0] + j)),
-                                         vld1q_f32(L[i].mu.out_f[1] + j)));
+            vst1q_f32(act + j, vmulq_f32(vsilu_fast(vld1q_f32(rmu->out_f[0] + j)),
+                                         vld1q_f32(rmu->out_f[1] + j)));
         tg = now_ms();
-        rk_run(&L[i].md, act);
+        rk_run(rmd, act);
         double th = now_ms();  // corrected: before any reference I/O
-        for (int j = 0; j < M*HID; j++) xn[j] = x1[j] + L[i].md.out_f[0][j];
+        for (int j = 0; j < M*HID; j++) xn[j] = x1[j] + rmd->out_f[0][j];
         if (refs) *sum_cos += cosine(xn, refs[i] + off * HID, M * HID);
         if (stage) {
             stage[0] += ta - t0; stage[1] += tb - ta; stage[2] += tc - tb;
@@ -786,8 +798,24 @@ static void forward_chunk(Layer *L, Session *S, const float *x_in, float *h, flo
     rmsnorm(xc, w_final, h, M, HID);
 }
 
+// P2: dual-stream interleaving — two independent sequences, shared RKNN contexts
+// guarded by g_npu_mu so CPU kernels of one stream overlap NPU calls of the other.
+typedef struct {
+    Layer *L; Session *S; const float *x_in;
+    float *h, *x1, *h2, *act, *ao, *ao_g, *x_buf, *x_alt;
+    float *w_final; const float *cos_t, *sin_t;
+    int off, M, lazy, sid;
+} DualArg;
+static void *dual_worker(void *p) {
+    DualArg *a = (DualArg *)p;
+    forward_chunk(a->L, a->S, a->x_in, a->h, a->x1, a->h2, a->act, a->ao, a->ao_g,
+                  a->x_buf, a->x_alt, a->w_final, a->cos_t, a->sin_t,
+                  a->off, a->M, a->lazy, a->sid, NULL, NULL, NULL);
+    return NULL;
+}
+
 int main(int argc, char **argv) {
-    // usage: e4b_model <dir> [verify|bench|profile] [chunk_M] [total_tokens] [lazy]
+    // usage: e4b_model <dir> [verify|bench|profile|dual] [chunk_M] [total_tokens] [lazy]
     if (argc < 2) { printf("usage: %s <dir> [verify|bench|profile] [M] [total] [lazy]\n", argv[0]); return 1; }
     const char *dir = argv[1];
     const char *mode = (argc > 2) ? argv[2] : "verify";
@@ -796,6 +824,7 @@ int main(int argc, char **argv) {
     int lazy = (argc > 5 && strcmp(argv[5], "lazy") == 0);
     if (strcmp(mode, "bench") == 0) g_mode = 1;
     else if (strcmp(mode, "profile") == 0) g_mode = 2;
+    else if (strcmp(mode, "dual") == 0) g_mode = 3;
     else g_mode = 0;
     if (total < M || total % M != 0 || total > MAXSEQ) { printf("bad M/total\n"); return 1; }
     g_dbg = (getenv("E4B_DBG") != NULL);
@@ -846,9 +875,25 @@ int main(int argc, char **argv) {
             if (rk_load(&L[i].mu, RKNN(n), M*HID, mu_out, 2)) return 1;
             snprintf(n, sizeof(n), "%smlp_down", tag);
             if (rk_load(&L[i].md, RKNN(n), M*FFN, o_out, 1)) return 1;
+            if (g_mode == 3) {
+                // second independent RKNN context set for dual-stream
+                L[i].qkv2 = (RK *)calloc(1, sizeof(RK));
+                L[i].o2 = (RK *)calloc(1, sizeof(RK));
+                L[i].mu2 = (RK *)calloc(1, sizeof(RK));
+                L[i].md2 = (RK *)calloc(1, sizeof(RK));
+                snprintf(n, sizeof(n), "%sqkv", tag);
+                if (rk_load(L[i].qkv2, RKNN(n), M*HID, L[i].full ? full_qkv : lin_qkv, L[i].full ? 3 : 4)) return 1;
+                snprintf(n, sizeof(n), "%so", tag);
+                if (rk_load(L[i].o2, RKNN(n), M*HID, o_out, 1)) return 1;
+                snprintf(n, sizeof(n), "%smlp_up", tag);
+                if (rk_load(L[i].mu2, RKNN(n), M*HID, mu_out, 2)) return 1;
+                snprintf(n, sizeof(n), "%smlp_down", tag);
+                if (rk_load(L[i].md2, RKNN(n), M*FFN, o_out, 1)) return 1;
+            }
         }
     }
-    printf("LOADED 24 layers (M=%d total=%d mode=%s)\n", M, total, mode); fflush(stdout);
+    printf("LOADED 24 layers (M=%d total=%d mode=%s%s)\n", M, total, mode,
+           g_mode == 3 ? " + 2nd RKNN context set" : ""); fflush(stdout);
     int has_lm = lm_head_load(dir, M);
     if (has_lm > 0) printf("LOADED LM HEAD (32 shards, vocab=%d)\n", VOCAB);
     else if (has_lm < 0) printf("LM HEAD LOAD FAILED\n");
@@ -856,7 +901,7 @@ int main(int argc, char **argv) {
 
     float *in_all = load_f32(dir, "in_x", total * HID);
     float *w_final = load_f32(dir, "w_final_norm", HID);
-    float *ref_final = (g_mode == 0) ? load_f32(dir, "ref_final", total * HID) : NULL;
+    float *ref_final = (g_mode == 0 || g_mode == 3) ? load_f32(dir, "ref_final", total * HID) : NULL;
     float *refs[NL]; memset(refs, 0, sizeof(refs));
     if (g_mode == 0) {
         char n[64];
@@ -876,7 +921,7 @@ int main(int argc, char **argv) {
         for (int off = 0; off < total; off += M) {
             double t0 = now_ms();
             forward_chunk(L, &S, in_all + off*HID, h, x1, h2, act, ao, ao_g, x_buf, x_alt,
-                          w_final, cos_t, sin_t, off, M, lazy, NULL, refs, &sum_cos);
+                          w_final, cos_t, sin_t, off, M, lazy, 0, NULL, refs, &sum_cos);
             compute_ms += now_ms() - t0;
             double cfin = cosine(h, ref_final + off*HID, M*HID);
             printf("VERIFY off=%3d cos_final=%.6f\n", off, cfin); fflush(stdout);
@@ -888,6 +933,42 @@ int main(int argc, char **argv) {
         if (has_lm > 0) printf("E5 E2E (24L+LMHEAD): %.1f ms  tok/s=%.1f\n",
                                compute_ms + lm_ms, M / ((compute_ms + lm_ms) / 1000.0));
         fflush(stdout);
+    } else if (g_mode == 3) {
+        // P2: two independent sequences, shared RKNN contexts with CPU/NPU overlap
+        Session S2; session_init(&S2);
+        float *hB = (float *)malloc(M*HID*sizeof(float)), *x1B = (float *)malloc(M*HID*sizeof(float));
+        float *h2B = (float *)malloc(M*HID*sizeof(float)), *actB = (float *)malloc(M*FFN*sizeof(float));
+        float *aoB = (float *)malloc(M*HID*sizeof(float)), *ao_gB = (float *)malloc(M*HID*sizeof(float));
+        float *x_bufB = (float *)malloc(M*HID*sizeof(float)), *x_altB = (float *)malloc(M*HID*sizeof(float));
+        const int NRUN = 3;
+        double times[NRUN];
+        for (int run = -1; run < NRUN; run++) {
+            session_reset(&S); session_reset(&S2);
+            DualArg da = {L,&S,in_all,h,x1,h2,act,ao,ao_g,x_buf,x_alt,w_final,cos_t,sin_t,0,M,lazy,0};
+            DualArg db = {L,&S2,in_all,hB,x1B,h2B,actB,aoB,ao_gB,x_bufB,x_altB,w_final,cos_t,sin_t,0,M,lazy,1};
+            pthread_t ta, tb;
+            double t0 = now_ms();
+            if (getenv("E4B_DUAL_SEQ")) {
+                dual_worker(&da); dual_worker(&db);
+            } else {
+                pthread_create(&ta, NULL, dual_worker, &da);
+                pthread_create(&tb, NULL, dual_worker, &db);
+                pthread_join(ta, NULL); pthread_join(tb, NULL);
+            }
+            double dt = now_ms() - t0;
+            if (run >= 0) times[run] = dt;
+            else printf("E5 DUAL warmup=%.1f ms  cosA=%.6f cosB=%.6f\n", dt,
+                        cosine(h, ref_final, M*HID), cosine(hB, ref_final, M*HID));
+        }
+        qsort(times, NRUN, sizeof(double), cmp_double);
+        double med = times[NRUN / 2];
+        printf("E5 DUAL RESULT: 2x%d token median=%.1f ms  per_seq=%.1f ms  24L tok/s=%.1f\n",
+               M, med, med / 2, (2.0 * M) / (med / 1000.0));
+        double lm_a = lm_head_run(dir, h, M, 0), lm_b = lm_head_run(dir, hB, M, 0);
+        printf("E5 DUAL E2E: 24L=%.1f + LMHEAD=%.1f => %.1f ms / %d token = %.1f tok/s\n",
+               med, lm_a + lm_b, med + lm_a + lm_b, 2 * M,
+               (2.0 * M) / ((med + lm_a + lm_b) / 1000.0));
+        fflush(stdout);
     } else {
         // bench / profile: warmup then repeat, report median & P95
         const int NRUN = 3;
@@ -898,7 +979,7 @@ int main(int argc, char **argv) {
             double t0 = now_ms();
             for (int off = 0; off < total; off += M)
                 forward_chunk(L, &S, in_all + off*HID, h, x1, h2, act, ao, ao_g, x_buf, x_alt,
-                              w_final, cos_t, sin_t, off, M, lazy,
+                              w_final, cos_t, sin_t, off, M, lazy, 0,
                               (g_mode == 2 && run >= 0) ? stage : NULL, NULL, NULL);
             double dt = now_ms() - t0;
             if (g_mode == 2) printf("PROFILE RUN %2d dt=%.1f quant=%.1f npu=%.1f dequant=%.1f\n",
