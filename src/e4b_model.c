@@ -226,7 +226,6 @@ static void rk_run(RK *r, const float *in) {
 
 // E5.1: 32-shard tied LM Head (248320x2048) W8A8
 static RK *g_lm = NULL;
-static float *g_logits = NULL;
 static int lm_head_load(const char *dir, int M) {
     char p[640];
     snprintf(p, sizeof(p), "%s/lm_head_n32_s0_w8a8.rknn", dir);
@@ -240,17 +239,27 @@ static int lm_head_load(const char *dir, int M) {
         if (rk_load(&lm[k], p, (size_t)M * HID, out_e, 1)) return -1;
     }
     g_lm = lm;
-    g_logits = (float *)malloc((size_t)M * VOCAB * sizeof(float));
     return 1;
 }
+// P1: quantize + rknn_run only; score INT8 outputs directly (no float32 dequant / logits assembly)
 static double lm_head_run(const char *dir, const float *h, int M, int verify) {
     if (!g_lm) return 0;
-    double t0 = now_ms();
+    double t0 = now_ms(), t_quant = 0, t_npu = 0;
     for (int k = 0; k < LMHEAD_SPLIT; k++) {
-        rk_run(&g_lm[k], h);
-        for (int t = 0; t < M; t++)
-            memcpy(g_logits + (size_t)t * VOCAB + (size_t)k * VCHUNK,
-                   g_lm[k].out_f[0] + (size_t)t * VCHUNK, VCHUNK * sizeof(float));
+        RK *r = &g_lm[k];
+        double q0 = now_ms();
+        if (r->ia.type == RKNN_TENSOR_INT8) {
+            float sc = qnt_scale(&r->ia);
+            int zp = (r->ia.qnt_type == RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC) ? r->ia.zp : 0;
+            neon_quant8(h, (signed char *)r->imem->virt_addr, (int)r->isz, sc, zp);
+        } else if (r->ia.type == RKNN_TENSOR_FLOAT16) {
+            unsigned short *p = (unsigned short *)r->imem->virt_addr;
+            for (size_t i = 0; i < r->isz / 2; i++) p[i] = f2half(h[i]);
+        } else memcpy(r->imem->virt_addr, h, r->isz);
+        t_quant += now_ms() - q0;
+        double n0 = now_ms();
+        rknn_run(r->ctx, NULL);
+        t_npu += now_ms() - n0;
     }
     double dt = now_ms() - t0;
     if (verify) {
@@ -258,19 +267,29 @@ static double lm_head_run(const char *dir, const float *h, int M, int verify) {
         int32_t *rt = (int32_t *)malloc(M * sizeof(int32_t));
         char p[640]; snprintf(p, sizeof(p), "%s/ref_top1.bin", dir);
         FILE *f = fopen(p, "rb"); fread(rt, sizeof(int32_t), M, f); fclose(f);
-        double dot = 0, na = 0, nb = 0; int hit = 0;
-        for (int t = 0; t < M; t++) {
-            int bi = 0; float bv = -1e30f;
-            for (int v = 0; v < VOCAB; v++) {
-                float a = g_logits[(size_t)t * VOCAB + v], b = ref[(size_t)t * VOCAB + v];
+        int best_idx[M]; float best_val[M];
+        for (int t = 0; t < M; t++) { best_val[t] = -1e30f; best_idx[t] = -1; }
+        double dot = 0, na = 0, nb = 0, s0 = now_ms();
+        for (int k = 0; k < LMHEAD_SPLIT; k++) {
+            RK *r = &g_lm[k];
+            float osc = qnt_scale(&r->oa[0]);
+            int ozp = (r->oa[0].qnt_type == RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC) ? r->oa[0].zp : 0;
+            signed char *op = (signed char *)r->omem[0]->virt_addr;
+            for (int t = 0; t < M; t++) for (int v = 0; v < VCHUNK; v++) {
+                int gv = k * VCHUNK + v;
+                float a = (r->oa[0].type == RKNN_TENSOR_INT8) ? (float)(op[t*VCHUNK+v] - ozp) * osc
+                        : ((float *)r->omem[0]->virt_addr)[t*VCHUNK+v];
+                float b = ref[(size_t)t*VOCAB + gv];
                 dot += (double)a * b; na += (double)a * a; nb += (double)b * b;
-                if (a > bv) { bv = a; bi = v; }
+                if (a > best_val[t]) { best_val[t] = a; best_idx[t] = gv; }
             }
-            if (bi == rt[t]) hit++;
         }
-        printf("E5 LMHEAD (32 shards): logits_cos=%.6f top1=%d/%d lm_ms=%.1f\n",
-               dot / (sqrt(na) * sqrt(nb)), hit, M, dt);
+        int hit = 0; for (int t = 0; t < M; t++) if (best_idx[t] == rt[t]) hit++;
+        printf("E5 LMHEAD DIRECT (32 shards): logits_cos=%.6f top1=%d/%d lm_ms=%.1f (quant=%.1f npu=%.1f score=%.1f)\n",
+               dot / (sqrt(na) * sqrt(nb)), hit, M, dt, t_quant, t_npu, now_ms() - s0);
         free(ref); free(rt);
+    } else {
+        printf("E5 LMHEAD DIRECT latency=%.1f ms (quant=%.1f npu=%.1f)\n", dt, t_quant, t_npu);
     }
     return dt;
 }
