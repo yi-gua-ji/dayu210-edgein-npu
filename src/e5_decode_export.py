@@ -13,8 +13,12 @@ OUT = "/home/ycg/edgein/e5-decode-m1"
 PREFIX = "thinker.model.language_model."
 LAYERS = json.load(open(f"{BASE}/manifest.json"))["layers"]
 os.makedirs(OUT, exist_ok=True)
-LAYER_IDS = [] if len(sys.argv) > 1 and sys.argv[1] == "none" else \
-            ([int(x) for x in sys.argv[1].split(",")] if len(sys.argv) > 1 else [0, 3])
+def parse_layers(s):
+    if s == "none": return []
+    if "-" in s:
+        a, b = s.split("-"); return list(range(int(a), int(b) + 1))
+    return [int(x) for x in s.split(",")]
+LAYER_IDS = parse_layers(sys.argv[1]) if len(sys.argv) > 1 else [0, 3]
 DO_LM = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 LM_RANGE = [int(x) for x in sys.argv[3].split(",")] if len(sys.argv) > 3 else [0, 32]
 

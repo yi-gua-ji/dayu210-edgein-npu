@@ -1,0 +1,358 @@
+// E5.3: full M=1 autoregressive generation on DAYU210 (custom W8A8 runtime).
+// Usage: e5_autoregressive <dir> [num_tokens] [core0:0|1] [start_token]
+// <dir>: 96 M=1 layer subgraphs, 32 M=1 LM Head shards, embed_fp16.bin,
+//        CPU-op weights Lxx_w_*.bin and w_final_norm.bin (from e4b-runtime).
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <math.h>
+#include <time.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <arm_neon.h>
+#include "rknn_api.h"
+
+#define NL 24
+#define H 16
+#define D 128
+#define QKV 6144
+#define HID 2048
+#define FFN 6144
+#define HQ 8
+#define HKV 2
+#define HD 256
+#define ROT 64
+#define QDIM 4096
+#define KVDIM 512
+#define VOCAB 248320
+#define LMS 32
+#define VCHUNK (VOCAB / LMS)
+#define MAXSEQ 1024
+#define EPS 1e-6f
+#define LT 1.4426950408889634f
+
+static double now_ms(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return ts.tv_sec*1000.0+ts.tv_nsec/1e6;}
+static int core0 = 1;
+
+static float half2f(unsigned short h) {
+    unsigned int s=(h&0x8000u)<<16, e=(h>>10)&0x1fu, m=h&0x3ffu, o;
+    if(e==0){ if(!m) o=s; else {float x=ldexpf((float)m,-24); if(s)x=-x; return x;} }
+    else if(e==31) o=s|0x7f800000u|(m<<13);
+    else o=s|((e+112)<<23)|(m<<13);
+    float r; memcpy(&r,&o,4); return r;
+}
+static float qnt_scale(const rknn_tensor_attr *a){
+    if(a->qnt_type==RKNN_TENSOR_QNT_DFP) return ldexpf(1.0f,-a->fl);
+    if(a->qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC && a->scale>0) return a->scale;
+    return 1.0f/64.0f;
+}
+static inline float fast_exp(float x){return exp2f(x*LT);}
+static inline float32x4_t vexp2_f(float32x4_t x){
+    float v[4]; vst1q_f32(v,x);
+    for(int i=0;i<4;i++) v[i]=exp2f(v[i]);
+    return vld1q_f32(v);
+}
+static inline float32x4_t vsigmoid_fast(float32x4_t x){
+    return vdupq_n_f32(1.0f)/(vdupq_n_f32(1.0f)+vexp2_f(vmulq_f32(vnegq_f32(x),vdupq_n_f32(LT))));
+}
+static inline float32x4_t vsilu_fast(float32x4_t x){return vmulq_f32(x,vsigmoid_fast(x));}
+
+static float *load_f32(const char *dir,const char *name,size_t n){
+    char p[640]; snprintf(p,sizeof(p),"%s/%s.bin",dir,name);
+    FILE *f=fopen(p,"rb"); if(!f){printf("missing %s\n",p);exit(1);}
+    float *a=(float*)malloc(n*sizeof(float));
+    if(fread(a,sizeof(float),n,f)!=n){printf("short read %s\n",p);exit(1);}
+    fclose(f); return a;
+}
+static void rmsnorm(const float *x,const float *w,float *o,int cols){
+    float var=0; for(int c=0;c<cols;c++) var+=x[c]*x[c];
+    float inv=1.0f/sqrtf(var/cols+EPS);
+    for(int c=0;c<cols;c++) o[c]=x[c]*inv*(1.0f+w[c]);
+}
+
+typedef struct { rknn_context ctx; rknn_tensor_mem *imem,*omem[4]; rknn_tensor_attr ia,oa[4];
+                 int n_out; size_t in_bytes; float isc,osc[4]; int izp,ozp[4]; } RK;
+static int rk_load(RK *r,const char *path){
+    memset(r,0,sizeof(*r));
+    if(rknn_init(&r->ctx,(void*)path,0,0,NULL)<0){printf("init FAIL %s\n",path);return 1;}
+    rknn_set_core_mask(r->ctx,core0?RKNN_NPU_CORE_0:RKNN_NPU_CORE_0_1_2);
+    memset(&r->ia,0,sizeof(r->ia)); r->ia.index=0;
+    rknn_query(r->ctx,RKNN_QUERY_INPUT_ATTR,&r->ia,sizeof(r->ia));
+    size_t in_e=1; for(uint32_t i=0;i<r->ia.n_dims;i++) in_e*=r->ia.dims[i];
+    r->in_bytes=in_e*(r->ia.type==RKNN_TENSOR_INT8?1:(r->ia.type==RKNN_TENSOR_FLOAT16?2:4));
+    r->isc=qnt_scale(&r->ia); r->izp=(r->ia.qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC)?r->ia.zp:0;
+    r->imem=rknn_create_mem(r->ctx,r->in_bytes);
+    rknn_set_io_mem(r->ctx,r->imem,&r->ia);
+    rknn_input_output_num io; memset(&io,0,sizeof(io));
+    rknn_query(r->ctx,RKNN_QUERY_IN_OUT_NUM,&io,sizeof(io));
+    r->n_out=io.n_output>4?4:io.n_output;
+    for(int i=0;i<r->n_out;i++){
+        memset(&r->oa[i],0,sizeof(r->oa[i])); r->oa[i].index=i;
+        rknn_query(r->ctx,RKNN_QUERY_OUTPUT_ATTR,&r->oa[i],sizeof(r->oa[i]));
+        size_t oe=1; for(uint32_t d=0;d<r->oa[i].n_dims;d++) oe*=r->oa[i].dims[d];
+        size_t esz=(r->oa[i].type==RKNN_TENSOR_INT8)?1:(r->oa[i].type==RKNN_TENSOR_FLOAT16?2:4);
+        r->omem[i]=rknn_create_mem(r->ctx,oe*esz);
+        rknn_set_io_mem(r->ctx,r->omem[i],&r->oa[i]);
+        r->osc[i]=qnt_scale(&r->oa[i]);
+        r->ozp[i]=(r->oa[i].qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC)?r->oa[i].zp:0;
+    }
+    return 0;
+}
+static void rk_run(RK *r,const float *in){
+    if(r->ia.type==RKNN_TENSOR_INT8){
+        signed char *p=(signed char*)r->imem->virt_addr;
+        float inv=1.0f/r->isc, zp=(float)r->izp;
+        for(size_t i=0;i<r->in_bytes;i++){
+            float v=in[i]*inv+zp;
+            p[i]=(signed char)(v>127?127:v<-128?-128:(int)(v>=0?v+0.5f:v-0.5f));
+        }
+    } else memcpy(r->imem->virt_addr,in,r->in_bytes);
+    rknn_run(r->ctx,NULL);
+}
+static void rk_out_f32(RK *r,int o,float *dst,size_t n){
+    if(r->oa[o].type==RKNN_TENSOR_INT8){
+        signed char *p=(signed char*)r->omem[o]->virt_addr;
+        float sc=r->osc[o]; int zp=r->ozp[o];
+        for(size_t i=0;i<n;i++) dst[i]=(float)(p[i]-zp)*sc;
+    } else memcpy(dst,r->omem[o]->virt_addr,n*sizeof(float));
+}
+
+typedef struct {
+    RK qkv,o,mu,md;
+    float *w_in,*w_post,*w_gdn_norm,*w_Alog,*w_dtb,*w_conv,*w_qnorm,*w_knorm;
+    int full;
+} Layer;
+
+// Exact M=1 GDN recurrent delta rule (T=1 limit of chunk_gated_delta_rule):
+//   v_pred = exp(g) * (k^T S);  v_new = beta*(v - v_pred);
+//   S_new  = exp(g)*S + k (x) v_new;  core = q^T S_new
+static void gdn_step(const float *qkv,const float *z,const float *b,const float *a,
+                     const float *wc,const float *Alog,const float *dtb,const float *nw,
+                     float *conv_hist,float *S,float *core){
+    float mqkv[QKV];
+    for(int c4=0;c4<QKV/4;c4++){
+        int c=c4*4;
+        float32x4_t s=vmulq_f32(vld1q_f32(wc+c*4+3),vld1q_f32(qkv+c));
+        s=vfmaq_f32(s,vld1q_f32(wc+c*4+2),vld1q_f32(conv_hist+2*QKV+c));
+        s=vfmaq_f32(s,vld1q_f32(wc+c*4+1),vld1q_f32(conv_hist+QKV+c));
+        s=vfmaq_f32(s,vld1q_f32(wc+c*4+0),vld1q_f32(conv_hist+c));
+        vst1q_f32(mqkv+c,vsilu_fast(s));
+    }
+    memmove(conv_hist,conv_hist+QKV,2*QKV*sizeof(float));
+    memcpy(conv_hist+2*QKV,qkv,QKV*sizeof(float));
+    for(int h=0;h<H;h++){
+        const float *q0=mqkv+h*D, *k0=mqkv+D*H+h*D, *v0=mqkv+2*D*H+h*D;
+        float sq=0,sk=0;
+        for(int d=0;d<D;d++){sq+=q0[d]*q0[d];sk+=k0[d]*k0[d];}
+        float rq=(1.0f/sqrtf(D))/sqrtf(sq+EPS), rk=1.0f/sqrtf(sk+EPS);
+        float q[D],k[D];
+        float32x4_t vrq=vdupq_n_f32(rq), vrk=vdupq_n_f32(rk);
+        for(int d=0;d<D;d+=4){
+            vst1q_f32(q+d,vmulq_f32(vld1q_f32(q0+d),vrq));
+            vst1q_f32(k+d,vmulq_f32(vld1q_f32(k0+d),vrk));
+        }
+        float beta=1.0f/(1.0f+fast_exp(-b[h]));
+        float x=a[h]+dtb[h];
+        float sp=x>20.0f?x:log1pf(fast_exp(x));
+        float ed=fast_exp(-expf(Alog[h])*sp);
+        float *Sh=S+h*D*D;
+        float32x4_t vpred[D/4];
+        for(int d=0;d<D/4;d++) vpred[d]=vdupq_n_f32(0.0f);
+        for(int aa=0;aa<D;aa++){
+            float32x4_t kv=vdupq_n_f32(ed*k[aa]);
+            float *Sa=Sh+aa*D;
+            for(int d=0;d<D/4;d++) vpred[d]=vfmaq_f32(vpred[d],kv,vld1q_f32(Sa+d*4));
+        }
+        float32x4_t *co=(float32x4_t*)(core+h*D);
+        for(int d=0;d<D/4;d++) co[d]=vdupq_n_f32(0.0f);
+        float32x4_t edv=vdupq_n_f32(ed);
+        for(int aa=0;aa<D;aa++){
+            float32x4_t ka=vdupq_n_f32(beta*k[aa]), qa=vdupq_n_f32(q[aa]);
+            float *Sa=Sh+aa*D;
+            for(int d=0;d<D/4;d++){
+                float32x4_t vn=vsubq_f32(vld1q_f32(v0+d),vpred[d]);
+                float32x4_t nrow=vfmaq_f32(vmulq_f32(edv,vld1q_f32(Sa+d*4)),ka,vn);
+                vst1q_f32(Sa+d*4,nrow);
+                co[d]=vfmaq_f32(co[d],qa,nrow);
+            }
+        }
+        float var=0; for(int d=0;d<D;d++) var+=core[h*D+d]*core[h*D+d];
+        float32x4_t r=vdupq_n_f32(1.0f/sqrtf(var/D+EPS));
+        for(int d=0;d<D;d+=4){
+            float32x4_t c=vld1q_f32(core+h*D+d), nwv=vld1q_f32(nw+d);
+            vst1q_f32(core+h*D+d,vmulq_f32(nwv,vmulq_f32(vmulq_f32(c,r),
+                      vsilu_fast(vld1q_f32(z+h*D+d)))));
+        }
+    }
+}
+
+// M=1 full attention with incremental KV cache + RoPE + output gate
+static void full_step(const float *qp,const float *kp,const float *vp,
+                      const float *wq,const float *wk,const float *cs,const float *sn,
+                      float *ao,float *kc,float *vc,int pos){
+    float q[HQ][HD],k[HKV][HD];
+    for(int h=0;h<HQ;h++){
+        const float *s=qp+h*(HD*2);
+        float var=0; for(int d=0;d<HD;d++) var+=s[d]*s[d];
+        float inv=1.0f/sqrtf(var/HD+EPS);
+        for(int d=0;d<HD;d++) q[h][d]=s[d]*inv*(1.0f+wq[d]);
+        for(int d=0;d<ROT/2;d++){
+            float a=q[h][d],b=q[h][d+ROT/2];
+            q[h][d]=a*cs[d]-b*sn[d]; q[h][d+ROT/2]=b*cs[d+ROT/2]+a*sn[d+ROT/2];
+        }
+    }
+    for(int h=0;h<HKV;h++){
+        const float *s=kp+h*HD;
+        float var=0; for(int d=0;d<HD;d++) var+=s[d]*s[d];
+        float inv=1.0f/sqrtf(var/HD+EPS);
+        for(int d=0;d<HD;d++) k[h][d]=s[d]*inv*(1.0f+wk[d]);
+        for(int d=0;d<ROT/2;d++){
+            float a=k[h][d],b=k[h][d+ROT/2];
+            k[h][d]=a*cs[d]-b*sn[d]; k[h][d+ROT/2]=b*cs[d+ROT/2]+a*sn[d+ROT/2];
+        }
+        memcpy(kc+((size_t)pos*HKV+h)*HD,k[h],HD*sizeof(float));
+        memcpy(vc+((size_t)pos*HKV+h)*HD,vp+h*HD,HD*sizeof(float));
+    }
+    const float scale=1.0f/sqrtf((float)HD);
+    float sc[MAXSEQ];
+    for(int h=0;h<HQ;h++){
+        int kh=h/(HQ/HKV);
+        float mx=-1e30f;
+        for(int j=0;j<=pos;j++){
+            const float32x4_t *kj=(const float32x4_t*)(kc+((size_t)j*HKV+kh)*HD);
+            float32x4_t acc=vdupq_n_f32(0.0f);
+            for(int d=0;d<HD/4;d++) acc=vfmaq_f32(acc,((const float32x4_t*)q[h])[d],kj[d]);
+            float s=vaddvq_f32(acc)*scale; sc[j]=s; if(s>mx)mx=s;
+        }
+        float sum=0;
+        for(int j=0;j<=pos;j++){ sc[j]=fast_exp(sc[j]-mx); sum+=sc[j]; }
+        float32x4_t *out=(float32x4_t*)(ao+h*HD);
+        for(int d=0;d<HD/4;d++) out[d]=vdupq_n_f32(0.0f);
+        for(int j=0;j<=pos;j++){
+            float32x4_t pv=vdupq_n_f32(sc[j]/sum);
+            const float32x4_t *vj=(const float32x4_t*)(vc+((size_t)j*HKV+kh)*HD);
+            for(int d=0;d<HD/4;d++) out[d]=vfmaq_f32(out[d],pv,vj[d]);
+        }
+        const float *g=qp+h*(HD*2)+HD;
+        for(int d=0;d<HD;d+=4)
+            vst1q_f32(ao+h*HD+d,vmulq_f32(vld1q_f32(ao+h*HD+d),vsigmoid_fast(vld1q_f32(g+d))));
+    }
+}
+
+int main(int argc,char **argv){
+    if(argc<2){printf("usage: %s <dir> [num_tokens] [core0:0|1] [start_token]\n",argv[0]);return 1;}
+    const char *dir=argv[1];
+    int ntok=(argc>2)?atoi(argv[2]):16;
+    core0=(argc>3)?atoi(argv[3]):1;
+    int cur_tok=(argc>4)?atoi(argv[4]):100;
+    char p[640],n[64];
+    Layer L[NL]; memset(L,0,sizeof(L));
+    float *gdn_state[NL], *conv_hist[NL], *kcache[6], *vcache[6];
+    for(int i=0;i<NL;i++){
+        snprintf(n,sizeof(n),"L%02d_",i);
+        L[i].full=(i%4==3);
+        snprintf(n,sizeof(n),"L%02d_w_in_ln",i);  L[i].w_in=load_f32(dir,n,HID);
+        snprintf(n,sizeof(n),"L%02d_w_post_ln",i); L[i].w_post=load_f32(dir,n,HID);
+        if(L[i].full){
+            snprintf(n,sizeof(n),"L%02d_w_q_norm",i); L[i].w_qnorm=load_f32(dir,n,HD);
+            snprintf(n,sizeof(n),"L%02d_w_k_norm",i); L[i].w_knorm=load_f32(dir,n,HD);
+            kcache[i/4]=(float*)calloc((size_t)MAXSEQ*HKV*HD,sizeof(float));
+            vcache[i/4]=(float*)calloc((size_t)MAXSEQ*HKV*HD,sizeof(float));
+        } else {
+            snprintf(n,sizeof(n),"L%02d_w_gdn_norm",i); L[i].w_gdn_norm=load_f32(dir,n,D);
+            snprintf(n,sizeof(n),"L%02d_w_A_log",i);    L[i].w_Alog=load_f32(dir,n,H);
+            snprintf(n,sizeof(n),"L%02d_w_dt_bias",i);  L[i].w_dtb=load_f32(dir,n,H);
+            snprintf(n,sizeof(n),"L%02d_w_conv1d",i);   L[i].w_conv=load_f32(dir,n,QKV*4);
+            gdn_state[i]=(float*)calloc((size_t)H*D*D,sizeof(float));
+            conv_hist[i]=(float*)calloc(3*QKV,sizeof(float));
+        }
+        snprintf(n,sizeof(n),"L%02d_qkv",i);
+        snprintf(p,sizeof(p),"%s/%s_w8a8.rknn",dir,n); if(rk_load(&L[i].qkv,p))return 1;
+        snprintf(n,sizeof(n),"L%02d_o",i);
+        snprintf(p,sizeof(p),"%s/%s_w8a8.rknn",dir,n); if(rk_load(&L[i].o,p))return 1;
+        snprintf(n,sizeof(n),"L%02d_mlp_up",i);
+        snprintf(p,sizeof(p),"%s/%s_w8a8.rknn",dir,n); if(rk_load(&L[i].mu,p))return 1;
+        snprintf(n,sizeof(n),"L%02d_mlp_down",i);
+        snprintf(p,sizeof(p),"%s/%s_w8a8.rknn",dir,n); if(rk_load(&L[i].md,p))return 1;
+        if((i+1)%6==0){printf("LOADED %d/24 layers\n",i+1);fflush(stdout);}
+    }
+    RK lm[LMS]; memset(lm,0,sizeof(lm));
+    for(int k=0;k<LMS;k++){snprintf(p,sizeof(p),"%s/lm_head_n32_s%d_w8a8.rknn",dir,k);if(rk_load(&lm[k],p))return 1;}
+    printf("LOADED LM HEAD 32 shards\n"); fflush(stdout);
+    float w_final[HID];
+    snprintf(p,sizeof(p),"%s/w_final_norm.bin",dir);
+    FILE *f=fopen(p,"rb"); if(!f){printf("missing w_final_norm\n");return 1;}
+    fread(w_final,sizeof(float),HID,f); fclose(f);
+    snprintf(p,sizeof(p),"%s/embed_fp16.bin",dir);
+    int efd=open(p,O_RDONLY); if(efd<0){printf("missing embed_fp16.bin\n");return 1;}
+    size_t esz=(size_t)VOCAB*HID*sizeof(unsigned short);
+    unsigned short *embed=(unsigned short*)mmap(NULL,esz,PROT_READ,MAP_PRIVATE,efd,0);
+    if(embed==MAP_FAILED){printf("embed mmap FAIL size=%zu\n",esz);return 1;}
+    close(efd);
+    printf("MMAP embed %.1f MB\n",esz/1e6); fflush(stdout);
+    float inv_freq[ROT/2];
+    for(int i=0;i<ROT/2;i++) inv_freq[i]=1.0f/powf(1e7f,(float)(2*i)/(float)ROT);
+    float *x=(float*)malloc(HID*sizeof(float)), *h=(float*)malloc(HID*sizeof(float));
+    float *x1=(float*)malloc(HID*sizeof(float)), *h2=(float*)malloc(HID*sizeof(float));
+    float *act=(float*)malloc(FFN*sizeof(float)), *ao=(float*)malloc(HID*sizeof(float));
+    int pos=0;
+    printf("E5.3 AUTOREGRESSIVE START ntok=%d core0=%d start=%d\n",ntok,core0,cur_tok);fflush(stdout);
+    for(int step=0;step<ntok;step++){
+        double t0=now_ms();
+        const unsigned short *er=embed+(size_t)cur_tok*HID;
+        for(int d=0;d<HID;d++) x[d]=half2f(er[d]);
+        float cs[ROT],sn[ROT];
+        for(int d=0;d<ROT;d++){float v=(float)pos*inv_freq[d%(ROT/2)];cs[d]=cosf(v);sn[d]=sinf(v);}
+        for(int i=0;i<NL;i++){
+            if(step==0 && getenv("AR_TRACE")){printf("L%02d qkv\n",i);fflush(stdout);}
+            rmsnorm(x,L[i].w_in,h,HID); rk_run(&L[i].qkv,h);
+            if(L[i].full){
+                float qp[QDIM],kp[KVDIM],vp[KVDIM];
+                rk_out_f32(&L[i].qkv,0,qp,QDIM);
+                rk_out_f32(&L[i].qkv,1,kp,KVDIM);
+                rk_out_f32(&L[i].qkv,2,vp,KVDIM);
+                full_step(qp,kp,vp,L[i].w_qnorm,L[i].w_knorm,cs,sn,ao,
+                          kcache[i/4],vcache[i/4],pos);
+            } else {
+                float a16[16],b16[16],qkv_f[QKV],z[HID];
+                rk_out_f32(&L[i].qkv,0,a16,16);
+                rk_out_f32(&L[i].qkv,1,b16,16);
+                rk_out_f32(&L[i].qkv,2,qkv_f,QKV);
+                rk_out_f32(&L[i].qkv,3,z,HID);
+                gdn_step(qkv_f,z,b16,a16,L[i].w_conv,L[i].w_Alog,L[i].w_dtb,
+                         L[i].w_gdn_norm,conv_hist[i],gdn_state[i],ao);
+            }
+            if(step==0 && getenv("AR_TRACE")){printf("L%02d o\n",i);fflush(stdout);}
+            rk_run(&L[i].o,ao);
+            float o_f[HID]; rk_out_f32(&L[i].o,0,o_f,HID);
+            for(int d=0;d<HID;d++) x1[d]=x[d]+o_f[d];
+            if(step==0 && getenv("AR_TRACE")){printf("L%02d mu\n",i);fflush(stdout);}
+            rmsnorm(x1,L[i].w_post,h2,HID); rk_run(&L[i].mu,h2);
+            float g[FFN],u[FFN];
+            rk_out_f32(&L[i].mu,0,g,FFN); rk_out_f32(&L[i].mu,1,u,FFN);
+            for(int j=0;j<FFN;j+=4)
+                vst1q_f32(act+j,vmulq_f32(vsilu_fast(vld1q_f32(g+j)),vld1q_f32(u+j)));
+            if(step==0 && getenv("AR_TRACE")){printf("L%02d md\n",i);fflush(stdout);}
+            rk_run(&L[i].md,act);
+            float d_f[HID]; rk_out_f32(&L[i].md,0,d_f,HID);
+            for(int d=0;d<HID;d++) x[d]=x1[d]+d_f[d];
+        }
+        rmsnorm(x,w_final,h,HID);
+        int best=0; float bv=-1e30f;
+        for(int k=0;k<LMS;k++){
+            rk_run(&lm[k],h);
+            signed char *o=(signed char*)lm[k].omem[0]->virt_addr;
+            float sc=lm[k].osc[0]; int zp=lm[k].ozp[0];
+            for(int v=0;v<VCHUNK;v++){
+                float val=(float)(o[v]-zp)*sc;
+                if(val>bv){bv=val;best=k*VCHUNK+v;}
+            }
+        }
+        printf("STEP %2d pos=%2d in=%d -> next=%d  %.1f ms\n",step,pos,cur_tok,best,now_ms()-t0);
+        fflush(stdout);
+        cur_tok=best; pos++;
+    }
+    return 0;
+}
