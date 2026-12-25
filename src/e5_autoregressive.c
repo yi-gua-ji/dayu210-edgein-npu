@@ -68,6 +68,26 @@ static float *load_f32(const char *dir,const char *name,size_t n){
     if(fread(a,sizeof(float),n,f)!=n){printf("short read %s\n",p);exit(1);}
     fclose(f); return a;
 }
+static int read_f32(const char *dir,const char *name,float *dst,size_t n){
+    char p[640]; snprintf(p,sizeof(p),"%s/%s.bin",dir,name);
+    FILE *f=fopen(p,"rb"); if(!f){printf("missing %s\n",p);return 1;}
+    if(fread(dst,sizeof(float),n,f)!=n){printf("short read %s\n",p);fclose(f);return 1;}
+    fclose(f); return 0;
+}
+static void write_f32(const char *dir,const char *name,const float *src,size_t n){
+    char p[640]; snprintf(p,sizeof(p),"%s/%s.bin",dir,name);
+    FILE *f=fopen(p,"wb"); if(f){fwrite(src,sizeof(float),n,f);fclose(f);}
+}
+static int read_i32(const char *dir,const char *name,int *v){
+    char p[640]; snprintf(p,sizeof(p),"%s/%s.bin",dir,name);
+    FILE *f=fopen(p,"rb"); if(!f){printf("missing %s\n",p);return 1;}
+    if(fread(v,sizeof(int),1,f)!=1){fclose(f);return 1;}
+    fclose(f); return 0;
+}
+static void write_i32(const char *dir,const char *name,int v){
+    char p[640]; snprintf(p,sizeof(p),"%s/%s.bin",dir,name);
+    FILE *f=fopen(p,"wb"); if(f){fwrite(&v,sizeof(int),1,f);fclose(f);}
+}
 static void rmsnorm(const float *x,const float *w,float *o,int cols){
     float var=0; for(int c=0;c<cols;c++) var+=x[c]*x[c];
     float inv=1.0f/sqrtf(var/cols+EPS);
@@ -336,9 +356,35 @@ int main(int argc,char **argv){
     FILE *ef = e6_path ? fopen(e6_path, "wb") : NULL;
     float (*e6_feat)[6][HID] = e6_on ? (float (*)[6][HID])calloc(ntok, sizeof(*e6_feat)) : NULL;
     int pos=0;
-    printf("E5.3 AUTOREGRESSIVE START ntok=%d core0=%d start=%d\n",ntok,core0,cur_tok);fflush(stdout);
+    const char *e7_load = getenv("E7_STATE_LOAD");
+    if(e7_load){
+        if(read_i32(e7_load,"state_pos",&pos))return 1;
+        for(int i=0;i<NL;i++){
+            snprintf(n,sizeof(n),"L%02d",i);
+            if(L[i].full){
+                int kl=0; char k[96],v[96],l[96];
+                snprintf(k,sizeof(k),"k_cache_%s",n);
+                snprintf(v,sizeof(v),"v_cache_%s",n);
+                snprintf(l,sizeof(l),"kv_len_%s",n);
+                if(read_i32(e7_load,l,&kl))return 1;
+                if(kl>MAXSEQ){printf("bad kv_len %d\n",kl);return 1;}
+                if(read_f32(e7_load,k,kcache[i/4],(size_t)kl*HKV*HD))return 1;
+                if(read_f32(e7_load,v,vcache[i/4],(size_t)kl*HKV*HD))return 1;
+            } else {
+                char g[96],c[96];
+                snprintf(g,sizeof(g),"gdn_state_%s",n);
+                snprintf(c,sizeof(c),"conv_hist_%s",n);
+                if(read_f32(e7_load,g,gdn_state[i],(size_t)H*D*D))return 1;
+                if(read_f32(e7_load,c,conv_hist[i],(size_t)3*QKV))return 1;
+            }
+        }
+        printf("E7 STATE LOADED pos=%d dir=%s\n",pos,e7_load);fflush(stdout);
+    }
+    const int e7_fixed = (getenv("E7_FIXED_TOKENS") != NULL);
+    printf("E5.3 AUTOREGRESSIVE START ntok=%d core0=%d start=%d pos=%d\n",ntok,core0,cur_tok,pos);fflush(stdout);
     for(int step=0;step<ntok;step++){
         double t0=now_ms();
+        if(e7_fixed) cur_tok=100+step;
         const unsigned short *er=embed+(size_t)cur_tok*HID;
         for(int d=0;d<HID;d++) x[d]=half2f(er[d]);
         float cs[ROT],sn[ROT];
@@ -412,6 +458,29 @@ int main(int argc,char **argv){
         printf("STEP %2d pos=%2d in=%d -> next=%d  %.1f ms\n",step,pos,cur_tok,best,now_ms()-t0);
         fflush(stdout);
         cur_tok=best; pos++;
+    }
+    const char *e7_save = getenv("E7_STATE_SAVE");
+    if(e7_save){
+        write_i32(e7_save,"state_pos",pos);
+        for(int i=0;i<NL;i++){
+            snprintf(n,sizeof(n),"L%02d",i);
+            if(L[i].full){
+                char k[96],v[96],l[96];
+                snprintf(k,sizeof(k),"k_cache_%s",n);
+                snprintf(v,sizeof(v),"v_cache_%s",n);
+                snprintf(l,sizeof(l),"kv_len_%s",n);
+                write_f32(e7_save,k,kcache[i/4],(size_t)pos*HKV*HD);
+                write_f32(e7_save,v,vcache[i/4],(size_t)pos*HKV*HD);
+                write_i32(e7_save,l,pos);
+            } else {
+                char g[96],c[96];
+                snprintf(g,sizeof(g),"gdn_state_%s",n);
+                snprintf(c,sizeof(c),"conv_hist_%s",n);
+                write_f32(e7_save,g,gdn_state[i],(size_t)H*D*D);
+                write_f32(e7_save,c,conv_hist[i],(size_t)3*QKV);
+            }
+        }
+        printf("E7 STATE SAVED pos=%d dir=%s\n",pos,e7_save);
     }
     if(ef) fclose(ef);
     return 0;

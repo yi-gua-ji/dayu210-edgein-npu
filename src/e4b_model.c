@@ -953,6 +953,34 @@ int main(int argc, char **argv) {
         double lm_ms = lm_head_run(dir, h, M, 1);
         if (has_lm > 0) printf("E5 E2E (24L+LMHEAD): %.1f ms  tok/s=%.1f\n",
                                compute_ms + lm_ms, M / ((compute_ms + lm_ms) / 1000.0));
+        if (getenv("E4B_STATE_SAVE")) {
+            const char *sd = getenv("E4B_STATE_SAVE");
+            char p[640], n[64];
+            snprintf(p, sizeof(p), "%s/state_pos.bin", sd);
+            FILE *fp = fopen(p, "wb");
+            if (fp) { int32_t v = total; fwrite(&v, sizeof(v), 1, fp); fclose(fp); }
+            for (int i = 0; i < NL; i++) {
+                snprintf(n, sizeof(n), "L%02d", i);
+                if (L[i].full) {
+                    char k[96], v[96], l[96];
+                    snprintf(k, sizeof(k), "k_cache_%s", n);
+                    snprintf(v, sizeof(v), "v_cache_%s", n);
+                    snprintf(l, sizeof(l), "kv_len_%s", n);
+                    dump_f32(sd, k, S.k_cache[i], (size_t)S.kv_len[i] * HKV * HD);
+                    dump_f32(sd, v, S.v_cache[i], (size_t)S.kv_len[i] * HKV * HD);
+                    snprintf(p, sizeof(p), "%s/%s.bin", sd, l);
+                    fp = fopen(p, "wb");
+                    if (fp) { fwrite(&S.kv_len[i], sizeof(int32_t), 1, fp); fclose(fp); }
+                } else {
+                    char g[96], c[96];
+                    snprintf(g, sizeof(g), "gdn_state_%s", n);
+                    snprintf(c, sizeof(c), "conv_hist_%s", n);
+                    dump_f32(sd, g, S.gdn_state[i], H * D * D);
+                    dump_f32(sd, c, S.conv_hist[i], 3 * QKV);
+                }
+            }
+            printf("E4B STATE SAVED pos=%d dir=%s\n", total, sd);
+        }
         fflush(stdout);
     } else if (g_mode == 3) {
         // P2: two independent sequences, shared RKNN contexts with CPU/NPU overlap
