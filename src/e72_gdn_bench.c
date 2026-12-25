@@ -162,6 +162,10 @@ static void gdn_single(const float *mqkv,const float *z,const float *b,const flo
                 float qk=0; for(int d=0;d<D;d++) qk+=q[d]*k[d];
                 printf("E72DIAG h0 t0 sq=%.6f sk=%.6f rq=%.6f rk=%.6f beta=%.6f ed=%.6f qk=%.6f v0=%.6f,%.6f,%.6f cp=%.6f,%.6f,%.6f\n",
                        sq,sk,rq,rk,beta,ed,qk,v0[0],v0[1],v0[2],cp[0],cp[1],cp[2]);
+                char p[640];
+                snprintf(p,sizeof(p),"./e72_data/d_cpn0.bin"); FILE *f=fopen(p,"wb"); if(f){fwrite(cp,sizeof(float),D,f);fclose(f);}
+                snprintf(p,sizeof(p),"./e72_data/d_z0.bin");   f=fopen(p,"wb"); if(f){fwrite(z+(t*H+h)*D,sizeof(float),D,f);fclose(f);}
+                snprintf(p,sizeof(p),"./e72_data/d_nw0.bin");  f=fopen(p,"wb"); if(f){fwrite(nw,sizeof(float),D,f);fclose(f);}
                 fflush(stdout);
             }
             norm_gate_row(cp,z+(t*H+h)*D,nw);
@@ -367,6 +371,7 @@ int main(int argc,char **argv){
         float *state=(float*)calloc((size_t)H*D*D,sizeof(float));
         double ms[64];
         for(int r=-1;r<NRUN;r++){
+            memset(state,0,(size_t)H*D*D*sizeof(float));
             if(m==0 && r==0 && getenv("E72_DUMP")){
                 char p[640]; snprintf(p,sizeof(p),"%s/c_mqkv.bin",dir);
                 FILE *f=fopen(p,"wb"); if(f){fwrite(mqkv,sizeof(float),(size_t)M*QKV,f);fclose(f);}
