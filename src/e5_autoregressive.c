@@ -172,32 +172,38 @@ static void gdn_step(const float *qkv,const float *z,const float *b,const float 
         float sp=x>20.0f?x:log1pf(fast_exp(x));
         float ed=fast_exp(-expf(Alog[h])*sp);
         float *Sh=S+h*D*D;
-        float32x4_t vpred[D/4];
-        for(int d=0;d<D/4;d++) vpred[d]=vdupq_n_f32(0.0f);
+        // Exact M=1 state recurrence; scalar FP32 matches PyTorch chunk reference.
+        float vpred_s[D];
+        for(int d=0;d<D;d++) vpred_s[d]=0.0f;
         for(int aa=0;aa<D;aa++){
-            float32x4_t kv=vdupq_n_f32(ed*k[aa]);
+            float kv=ed*k[aa];
             float *Sa=Sh+aa*D;
-            for(int d=0;d<D/4;d++) vpred[d]=vfmaq_f32(vpred[d],kv,vld1q_f32(Sa+d*4));
+            for(int d=0;d<D;d++) vpred_s[d]+=kv*Sa[d];
         }
-        float32x4_t *co=(float32x4_t*)(core+h*D);
-        for(int d=0;d<D/4;d++) co[d]=vdupq_n_f32(0.0f);
-        float32x4_t edv=vdupq_n_f32(ed);
+        for(int d=0;d<D;d++) core[h*D+d]=0.0f;
         for(int aa=0;aa<D;aa++){
-            float32x4_t ka=vdupq_n_f32(beta*k[aa]), qa=vdupq_n_f32(q[aa]);
+            float ka=beta*k[aa], qa=q[aa];
             float *Sa=Sh+aa*D;
-            for(int d=0;d<D/4;d++){
-                float32x4_t vn=vsubq_f32(vld1q_f32(v0+d),vpred[d]);
-                float32x4_t nrow=vfmaq_f32(vmulq_f32(edv,vld1q_f32(Sa+d*4)),ka,vn);
-                vst1q_f32(Sa+d*4,nrow);
-                co[d]=vfmaq_f32(co[d],qa,nrow);
+            for(int d=0;d<D;d++){
+                float vn=v0[d]-vpred_s[d];
+                float nrow=ed*Sa[d]+ka*vn;
+                Sa[d]=nrow;
+                core[h*D+d]+=qa*nrow;
             }
         }
         if(g_diag){
-            float cn=0; for(int d=0;d<D;d++) cn+=core[h*D+d]*core[h*D+d];
-            printf("DIAG h=%2d core_raw_norm=%.6f beta=%.5f ed=%.5f\n",h,sqrtf(cn),beta,ed);
+            float cn=0, rc=0, dt=0, refc[D];
+            for(int d=0;d<D;d++){ cn+=core[h*D+d]*core[h*D+d]; refc[d]=0; }
+            for(int aa=0;aa<D;aa++){
+                float coeff=beta*k[aa];
+                for(int d=0;d<D;d++) refc[d]+=q[aa]*coeff*v0[d];
+            }
+            for(int d=0;d<D;d++){ rc+=refc[d]*refc[d]; dt+=core[h*D+d]*refc[d]; }
+            printf("DIAG h=%2d neon=%.6f scalar=%.6f cos=%.5f beta=%.5f ed=%.5f\n",
+                   h,sqrtf(cn),sqrtf(rc),dt/(sqrtf(cn)*sqrtf(rc)+1e-30f),beta,ed);
+            if(h==0){ DD("e6d_q_h0",q,D); DD("e6d_k_h0",k,D); DD("e6d_v_h0",v0,D); DD("e6d_core_h0",core,D); }
             fflush(stdout);
         }
-        DD("e6d_core_h0",core,H*D);
         float var=0; for(int d=0;d<D;d++) var+=core[h*D+d]*core[h*D+d];
         float32x4_t r=vdupq_n_f32(1.0f/sqrtf(var/D+EPS));
         for(int d=0;d<D;d+=4){

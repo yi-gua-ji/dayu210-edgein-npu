@@ -68,7 +68,7 @@ refs = {
     "x0": x.reshape(-1).numpy(), "h0": h0.reshape(-1).numpy(),
     "a16": a.numpy(), "b16": b.numpy(), "qkv": qkv_raw.reshape(-1).numpy(),
     "z": z.reshape(-1).numpy(), "mqkv": mq.reshape(-1).numpy(),
-    "core_h0": core.reshape(-1).numpy(), "ao": normed.reshape(-1).numpy(),
+    "core_h0": core.reshape(-1).numpy()[:D], "ao": normed.reshape(-1).numpy(),
     "of": of.reshape(-1).numpy(),
 }
 for tag, ref in refs.items():
