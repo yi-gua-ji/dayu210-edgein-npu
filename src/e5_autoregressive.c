@@ -390,7 +390,14 @@ int main(int argc,char **argv){
         dec_hist = (float (*)[DL][DHID])calloc((size_t)DT*DL*DHID,sizeof(float));
         printf("E7 DECISION LOADED dir=%s\n",dd); fflush(stdout);
     }
-    const float dec_state[10] = {0.15f,0.25f,0.10f,0.05f,0.20f,0.15f,0.10f,0.05f,4.0f,3.0f};
+    float dec_state[10] = {0.15f,0.25f,0.10f,0.05f,0.20f,0.15f,0.10f,0.05f,4.0f,3.0f};
+    const char *stf = getenv("E7_DEC_STATE_FILE");
+    if(stf){
+        FILE *sf=fopen(stf,"rb");
+        if(!sf || fread(dec_state,sizeof(float),10,sf)!=10){printf("E7 DEC STATE FAIL %s\n",stf);return 1;}
+        fclose(sf);
+        printf("E7 DEC STATE LOADED %s\n",stf);fflush(stdout);
+    }
     const int force_listen = (getenv("E7_DEC_FORCE_LISTEN") != NULL);
     printf("E5.3 AUTOREGRESSIVE START ntok=%d core0=%d start=%d pos=%d\n",ntok,core0,cur_tok,pos);fflush(stdout);
     for(int step=0;step<ntok;step++){
