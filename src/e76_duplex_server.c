@@ -40,6 +40,11 @@ static unsigned short f2half(float f){
     return (unsigned short)(s|((unsigned int)ne<<10)|(m>>13));
 }
 
+static float qnt_scale(const rknn_tensor_attr *a){
+    if(a->qnt_type==RKNN_TENSOR_QNT_DFP) return ldexpf(1.0f,-a->fl);
+    if(a->qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC && a->scale>0) return a->scale;
+    return 1.0f/64.0f;
+}
 static rknn_context actx = 0;
 static rknn_tensor_attr aia, aoa;
 static rknn_tensor_mem *aimem = 0, *aomem = 0;
@@ -109,12 +114,23 @@ int main(int argc, char **argv){
             if(nb!=(int)(AUDIO_IN*sizeof(float)) || fread(mel,1,nb,in)!=(size_t)nb){
                 fprintf(out,"ERROR bad audio\n");fflush(out);free(mel);continue;
             }
-            if(isz==2){unsigned short *p=(unsigned short*)aimem->virt_addr;for(int i=0;i<AUDIO_IN;i++)p[i]=f2half(mel[i]);}
+            if(aia.type==RKNN_TENSOR_INT8){
+                float sc=qnt_scale(&aia); int zp=(aia.qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC)?aia.zp:0;
+                signed char *p=(signed char*)aimem->virt_addr;
+                for(int i=0;i<AUDIO_IN;i++){
+                    float v=mel[i]/sc+zp;
+                    p[i]=(signed char)(v>127?127:v<-128?-128:(int)(v>=0?v+0.5f:v-0.5f));
+                }
+            } else if(isz==2){unsigned short *p=(unsigned short*)aimem->virt_addr;for(int i=0;i<AUDIO_IN;i++)p[i]=f2half(mel[i]);}
             else memcpy(aimem->virt_addr,mel,AUDIO_IN*sizeof(float));
             free(mel);
             rknn_run(actx,NULL);
             float *emb=(float*)malloc(AUDIO_OUT*sizeof(float));
-            if(osz==2)for(int i=0;i<AUDIO_OUT;i++)emb[i]=half2f(((unsigned short*)aomem->virt_addr)[i]);
+            if(aoa.type==RKNN_TENSOR_INT8){
+                float sc=qnt_scale(&aoa); int zp=(aoa.qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC)?aoa.zp:0;
+                signed char *p=(signed char*)aomem->virt_addr;
+                for(int i=0;i<AUDIO_OUT;i++) emb[i]=(float)(p[i]-zp)*sc;
+            } else if(osz==2)for(int i=0;i<AUDIO_OUT;i++)emb[i]=half2f(((unsigned short*)aomem->virt_addr)[i]);
             else memcpy(emb,aomem->virt_addr,AUDIO_OUT*sizeof(float));
             float out8[8],pr[6],mx=-1e30f,sum=0;
             sh_forward(&sh,emb,g_playing,g_since_play,g_silence,out8);
@@ -126,18 +142,32 @@ int main(int argc, char **argv){
             g_state[7]=1.0f/(1.0f+expf(-out8[7]));
             g_state[8]=4.0f; g_state[9]=3.0f;
             int speaking=(pr[1]+pr[3]+pr[4])>=0.3f;
-            int step=g_step%(int)nstep;
-            if(speaking){
-                if(!seg_active){seg_active=1;seg_start=step;}
-                last_spoken=step;
-            } else if(seg_active){seg_active=0;}
+            int step=g_step%MAX_STEPS;
+            if(speaking){seg_active=1;last_spoken=step;}
+            else seg_active=0;
             copy_capture(0,step);                       // suffix = current position
             copy_capture(1,last_spoken);                // last_audio = last speaking position
             copy_capture(2,seg_active?seg_start:0);     // first_audio = segment onset
-            g_step++;
             if(g_since_play<50) g_since_play++;
             if(!speaking) g_silence=(g_silence<80)?g_silence+1:80; else g_silence=0;
             send_state(out,pr,g_state[6],g_state[7]);
+        } else if(strncmp(cmd,"HIDDEN ",7)==0){
+            int nb=atoi(cmd+7);
+            size_t need=(size_t)E6_LAYERS*DHID*sizeof(float);
+            if(nb!=(int)need){fprintf(out,"ERROR bad hidden\n");fflush(out);continue;}
+            float *buf=(float*)malloc(nb);
+            if(fread(buf,1,nb,in)!=(size_t)nb){fprintf(out,"ERROR short hidden\n");fflush(out);free(buf);continue;}
+            int slot=g_step%MAX_STEPS;
+            memcpy(feat_stream[slot],buf,need);
+            free(buf);
+            if(!seg_active){seg_active=1;seg_start=slot;}
+            last_spoken=slot;
+            copy_capture(0,slot);
+            copy_capture(1,last_spoken);
+            copy_capture(2,seg_active?seg_start:0);
+            g_step++;
+            fprintf(stderr,"HIDDEN slot=%d g_step=%d\n",slot,g_step);
+            fprintf(out,"HIDDEN %d\n",g_step);fflush(out);
         } else if(strcmp(cmd,"PLAYBACK_START")==0){
             g_playing=1;g_since_play=0;
             fprintf(out,"PLAYBACK 1\n");fflush(out);

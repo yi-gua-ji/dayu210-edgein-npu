@@ -23,6 +23,11 @@ static unsigned short f2half(float f){
     if(ne>=31) return (unsigned short)(s|0x7c00u);
     return (unsigned short)(s|((unsigned int)ne<<10)|(m>>13));
 }
+static float qnt_scale(const rknn_tensor_attr *a){
+    if(a->qnt_type==RKNN_TENSOR_QNT_DFP) return ldexpf(1.0f,-a->fl);
+    if(a->qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC && a->scale>0) return a->scale;
+    return 1.0f/64.0f;
+}
 int main(int argc,char**argv){
     if(argc<4)return 1;
     rknn_context ctx=0;
@@ -35,21 +40,35 @@ int main(int argc,char**argv){
     size_t ie=1,oe=1;
     for(uint32_t i=0;i<ia.n_dims;i++) ie*=ia.dims[i];
     for(uint32_t i=0;i<oa.n_dims;i++) oe*=oa.dims[i];
-    size_t isz=(ia.type==RKNN_TENSOR_FLOAT16)?2:4, osz=(oa.type==RKNN_TENSOR_FLOAT16)?2:4;
-    rknn_tensor_mem *imem=rknn_create_mem(ctx,ie*isz), *omem=rknn_create_mem(ctx,oe*osz);
+    size_t isz=(ia.type==RKNN_TENSOR_FLOAT16)?2:((ia.type==RKNN_TENSOR_INT8)?1:4);
+    size_t osz=(oa.type==RKNN_TENSOR_FLOAT16)?2:((oa.type==RKNN_TENSOR_INT8)?1:4);
+    size_t imem_sz=ia.size_with_stride?ia.size_with_stride:ie*isz;
+    size_t omem_sz=oa.size_with_stride?oa.size_with_stride:oe*osz;
+    rknn_tensor_mem *imem=rknn_create_mem(ctx,imem_sz), *omem=rknn_create_mem(ctx,omem_sz);
     rknn_set_io_mem(ctx,imem,&ia); rknn_set_io_mem(ctx,omem,&oa);
     FILE *f=fopen(argv[2],"rb"); if(!f){printf("missing mel\n");return 1;}
     float *mel=(float*)malloc(ie*sizeof(float));
     if(fread(mel,sizeof(float),ie,f)!=ie){printf("short mel\n");return 1;}
     fclose(f);
-    if(isz==2){unsigned short *ip=(unsigned short*)imem->virt_addr; for(size_t i=0;i<ie;i++) ip[i]=f2half(mel[i]);}
+    if(ia.type==RKNN_TENSOR_INT8){
+        float sc=qnt_scale(&ia); int zp=(ia.qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC)?ia.zp:0;
+        signed char *p=(signed char*)imem->virt_addr;
+        for(size_t i=0;i<ie;i++){
+            float v=mel[i]/sc+zp;
+            p[i]=(signed char)(v>127?127:v<-128?-128:(int)(v>=0?v+0.5f:v-0.5f));
+        }
+    } else if(isz==2){unsigned short *ip=(unsigned short*)imem->virt_addr; for(size_t i=0;i<ie;i++) ip[i]=f2half(mel[i]);}
     else memcpy(imem->virt_addr,mel,ie*sizeof(float));
     free(mel);
     double t0=now_ms();
     for(int k=0;k<3;k++) rknn_run(ctx,NULL);
     double dt=(now_ms()-t0)/3;
     float *out=(float*)malloc(oe*sizeof(float));
-    if(osz==2) for(size_t i=0;i<oe;i++) out[i]=half2f(((unsigned short*)omem->virt_addr)[i]);
+    if(oa.type==RKNN_TENSOR_INT8){
+        float sc=qnt_scale(&oa); int zp=(oa.qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC)?oa.zp:0;
+        signed char *p=(signed char*)omem->virt_addr;
+        for(size_t i=0;i<oe;i++) out[i]=(float)(p[i]-zp)*sc;
+    } else if(osz==2) for(size_t i=0;i<oe;i++) out[i]=half2f(((unsigned short*)omem->virt_addr)[i]);
     else memcpy(out,omem->virt_addr,oe*4);
     f=fopen(argv[3],"wb"); fwrite(out,sizeof(float),oe,f); fclose(f);
     printf("E76-PROBE in=%zu(t=%d fmt=%d dims=[",ie,ia.type,ia.fmt);

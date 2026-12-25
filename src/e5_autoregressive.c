@@ -11,6 +11,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <arm_neon.h>
 #include "rknn_api.h"
 #include "e73_decision.h"
@@ -352,7 +355,7 @@ int main(int argc,char **argv){
     float *act=(float*)malloc(FFN*sizeof(float)), *ao=(float*)malloc(HID*sizeof(float));
     // E6: intermediate hidden-state capture (decision [8,10,12] + talker [0,16,23])
     const int e6_layers[6] = {0, 8, 10, 12, 16, 23};
-    int e6_on = (getenv("E6_DUMP") != NULL);
+    int e6_on = (getenv("E6_DUMP") != NULL) || (getenv("E7_HIDDEN_HOST") != NULL);
     const char *e6_path = getenv("E6_DUMP_FILE");
     FILE *ef = e6_path ? fopen(e6_path, "wb") : NULL;
     float (*e6_feat)[6][HID] = e6_on ? (float (*)[6][HID])calloc(ntok, sizeof(*e6_feat)) : NULL;
@@ -400,6 +403,17 @@ int main(int argc,char **argv){
     }
     const int force_listen = (getenv("E7_DEC_FORCE_LISTEN") != NULL);
     const int dec_playback = (getenv("E7_DEC_PLAYBACK") && atoi(getenv("E7_DEC_PLAYBACK")) != 0);
+    int hid_fd = -1;
+    const char *hh = getenv("E7_HIDDEN_HOST"), *hport = getenv("E7_HIDDEN_PORT");
+    if(hh && hport){
+        hid_fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in sa; memset(&sa,0,sizeof(sa));
+        sa.sin_family=AF_INET; sa.sin_port=htons(atoi(hport));
+        inet_pton(AF_INET, hh, &sa.sin_addr);
+        if(hid_fd<0 || connect(hid_fd,(struct sockaddr*)&sa,sizeof(sa))<0){
+            printf("E7 HIDDEN CONNECT FAIL %s:%s\n",hh,hport); hid_fd=-1;
+        } else { printf("E7 HIDDEN STREAM %s:%s\n",hh,hport); fflush(stdout); }
+    }
     printf("E5.3 AUTOREGRESSIVE START ntok=%d core0=%d start=%d pos=%d\n",ntok,core0,cur_tok,pos);fflush(stdout);
     for(int step=0;step<ntok;step++){
         double t0=now_ms();
@@ -498,6 +512,13 @@ int main(int argc,char **argv){
         }
         printf("STEP %2d pos=%2d in=%d -> next=%d  %.1f ms\n",step,pos,cur_tok,best,now_ms()-t0);
         fflush(stdout);
+        if(hid_fd>=0){
+            size_t hb=(size_t)6*HID*sizeof(float);
+            char hdr[64]; int hn=snprintf(hdr,sizeof(hdr),"HIDDEN %zu\n",hb);
+            if(write(hid_fd,hdr,hn)!=hn || write(hid_fd,e6_feat[step],hb)!=(ssize_t)hb){
+                printf("E7 HIDDEN SEND FAIL\n"); close(hid_fd); hid_fd=-1;
+            }
+        }
         cur_tok=best; pos++;
     }
     const char *e7_save = getenv("E7_STATE_SAVE");

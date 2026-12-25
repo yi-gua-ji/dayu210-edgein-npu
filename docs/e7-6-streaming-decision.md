@@ -56,14 +56,20 @@ mel_voice0.bin (128×400 f32)
 | 2 | 0.781 / 0.015 / 0.157 | 1 | `ignore` [0.343, 0.298, 0.359] |
 | 3 | 0.887 / 0.011 / 0.011 | 1 | `answer` [0.523, 0.258, 0.219] |
 
-## 四、剩余工作
+## 四、隐藏态实时流、W8A8 加速与 TTS 联动
 
-1. **隐藏态流接入常驻服务**：当前 `feat_stream` 来自 `e6_feat.bin`（板端真实隐藏态循环回放），下一步把 24 层自研 Runtime 的层循环隐藏态通过共享内存/管道实时喂给 `e76_duplex_server`；
-2. **声学前端加速**：343 ms 编码压到 ≤150 ms 以支持 500 ms 更新周期（短窗口编码、增量 Mel、历史特征缓存、NPU 优先级调度）；
-3. **PC TTS 联动**：由 PC 侧根据 `DECISION` 控制真实 TTS 播放/打断，并回传 `PLAYBACK_START/STOP`；
-4. 持续跟进 RKNPU 数值漂移（E7.1.1）。
+1. **隐藏态实时流接入常驻服务**：`e5_autoregressive.c` 新增 `E7_HIDDEN_HOST`/`E7_HIDDEN_PORT`，每步把 6 层隐藏态（48 KB）以 `HIDDEN <nbytes>` 发给 `e76_duplex_server`；服务端写入 `feat_stream` 环形槽并按声学 `speaking` 段更新 `suffix / last_audio / first_audio`。板端实测 3 步推理，服务端日志确认收到 `HIDDEN slot=0/1/2`。**三时间点不再来自 `e6_feat.bin` 回放**。
+2. **声学前端 W8A8 加速**：`src/e76_state_audio_quant.py` 用 24 个真实 mel 变体 `.npy` 校准集量化出 `edgein_state_audio_w8a8.rknn`（379 MB）。板端实测 **119.47 ms**（FP16 343.47 ms 的 **2.88×**，达成 ≤150 ms / 500 ms 周期目标），ONNX cosine 0.9555，下游 C StateHead 概率 `[0.4336,0.0463,0.3385,...]` 与 FP16 `[0.4326,0.0477,0.3102,...]` 接近，决策序列一致。但常驻服务在 `since_bc=0` 工作点下 W8A8 声学状态发生翻转（如 noise_echo 0.98），**故默认仍使用 FP16 稳定版，W8A8 需改进校准/保留 FP16 IO 后再启用**。
+3. **PC TTS 联动**：`e76_pc_duplex.py --tts` 通过 `win32com.client.Dispatch("SAPI.SpVoice")` 实现 `answer → PLAYBACK_START + Speak(async)`、`yield → Speak("", 2) 打断 + PLAYBACK_STOP`。5 轮联调通信与 SAPI 初始化正常（当前测试输入下决策均为 `ignore`，未触发播放）。
 
-## 五、代码与产物
+## 五、重要发现与剩余工作
+
+- **StateHead 输入语义偏差（需修正）**：官方 `components.py._classify_state` 将 `align(vectors)` 嵌入 `input_ids` 后经 Thinker 前 `llm_layers=8` 层，取 `output[:, -slots:]` 作为 `state_head` 输入；当前 E7.5/E7.6 直接把 `align(vectors)` 喂给 `StateHead`。C 实现与 PyTorch 逐位一致，但相对官方缺少 Thinker 前 8 层，声学概率非官方语义。**后续需导出 Thinker 前 8 层 48-token 子图并替换 `state_audio.rknn` 输出接口**。
+- **声学前端进一步加速**：FP16 343 ms 需压到 ≤150 ms 且保持状态稳定（可尝试混合量化或 FP16 IO + W8A8 权重）；
+- **实时麦克风回声抑制**：播放期间麦克风会采到扬声器回声，需 playback-aware 阈值；
+- 持续跟进 RKNPU 数值漂移（E7.1.1）。
+
+## 六、代码与产物
 
 - `src/e76_state_audio_export.py`、`src/e76_state_audio_probe.c`、`src/e76_state_head_export.py`、`src/e76_state_head.c`；
 - `src/e5_autoregressive.c`：`E7_DEC_PLAYBACK`、`E7_DEC_STATE_FILE`；

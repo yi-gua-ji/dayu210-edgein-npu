@@ -164,6 +164,48 @@ def live(base, host, port):
         c.close()
 
 
+def tts_loop(base, host, port, interval=0.5, reply="收到，我继续听你说。"):
+    """PC TTS playback coupled to board semantic decisions (SAPI via win32com)."""
+    import win32com.client
+    mf = np.fromfile(os.path.join(base, "e76_mel_filters.bin"), np.float32).reshape(201, N_MELS)
+    pcm = np.fromfile(os.path.join(base, "e76_test_pcm.bin"), np.int16).copy()
+    mel = mel_from_pcm(pcm, mf)
+    voice = win32com.client.Dispatch("SAPI.SpVoice")
+    voice.Rate = 1
+    c = DuplexClient(host, port)
+    playing = False
+    print("TTS duplex started (SAPI, Ctrl+C to stop)")
+    try:
+        i = 0
+        while True:
+            st = c.audio(mel)
+            dc = c.decide()
+            parts = dc.split()
+            action = parts[1] if len(parts) > 1 else "ignore"
+            probs = parts[2] if len(parts) > 2 else ""
+            if action == "yield" and playing:
+                voice.Speak("", 2)          # SVSFPurgeBeforeSpeak: semantic interrupt
+                print(c.playback(False))
+                playing = False
+                print(f"[{i}] INTERRUPT {probs}")
+            elif action == "answer" and not playing:
+                print(c.playback(True))
+                playing = True
+                voice.Speak(reply, 1)       # SVSFlagsAsync
+                print(f"[{i}] ANSWER {probs} -> TTS: {reply}")
+            else:
+                print(f"[{i}] {action.upper()} {probs} (playing={playing})")
+            # NOTE: speaker echo may trigger self-interrupt; playback-aware threshold
+            # must be configured on the board acoustic frontend in live microphone mode.
+            i += 1
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        voice.Speak("", 2)
+        c.close()
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default=os.path.dirname(os.path.abspath(__file__)))
@@ -171,10 +213,14 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=9000)
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--simulate", action="store_true")
+    ap.add_argument("--tts", action="store_true")
+    ap.add_argument("--tts-reply", default="收到，我继续听你说。")
     ap.add_argument("--interval", type=float, default=0.5)
     a = ap.parse_args()
     if a.selftest:
         selftest(a.base)
+    elif a.tts:
+        tts_loop(a.base, a.host, a.port, a.interval, a.tts_reply)
     elif a.simulate:
         simulate(a.base, a.host, a.port, a.interval)
     else:
