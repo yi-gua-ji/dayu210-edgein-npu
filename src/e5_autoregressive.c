@@ -399,6 +399,7 @@ int main(int argc,char **argv){
         printf("E7 DEC STATE LOADED %s\n",stf);fflush(stdout);
     }
     const int force_listen = (getenv("E7_DEC_FORCE_LISTEN") != NULL);
+    const int dec_playback = (getenv("E7_DEC_PLAYBACK") && atoi(getenv("E7_DEC_PLAYBACK")) != 0);
     printf("E5.3 AUTOREGRESSIVE START ntok=%d core0=%d start=%d pos=%d\n",ntok,core0,cur_tok,pos);fflush(stdout);
     for(int step=0;step<ntok;step++){
         double t0=now_ms();
@@ -462,7 +463,7 @@ int main(int argc,char **argv){
                 memcpy(hidden[0], dec_hist[slot],            (size_t)DL*DHID*sizeof(float));
                 memcpy(hidden[1], dec_hist[(slot+2)%DT],    (size_t)DL*DHID*sizeof(float));
                 memcpy(hidden[2], dec_hist[(slot+1)%DT],    (size_t)DL*DHID*sizeof(float));
-                dec_run(&dec, (const float *)hidden, dec_state, 0, pr);
+                dec_run(&dec, (const float *)hidden, dec_state, dec_playback, pr);
                 int act = (pr[0]>=pr[1] && pr[0]>=pr[2]) ? 0 : ((pr[1]>=pr[2]) ? 1 : 2);
                 const char *an[3] = {"answer","listen","ignore"};
                 printf("E7_DEC step=%2d t=%.1fms probs=%.4f,%.4f,%.4f action=%s\n",
