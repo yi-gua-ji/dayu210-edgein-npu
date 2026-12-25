@@ -835,6 +835,8 @@ static void *dual_worker(void *p) {
 }
 
 int main(int argc, char **argv) {
+    // RK3588 = 4x A76 + 4x A55; default to 4 big cores unless overridden.
+    if (!getenv("OMP_NUM_THREADS")) omp_set_num_threads(4);
     // usage: e4b_model <dir> [verify|bench|profile|dual] [chunk_M] [total_tokens] [lazy]
     if (argc < 2) { printf("usage: %s <dir> [verify|bench|profile] [M] [total] [lazy]\n", argv[0]); return 1; }
     const char *dir = argv[1];

@@ -24,13 +24,35 @@ static double now_ms(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts)
 static inline float fast_exp(float x){return exp2f(x*LT);}
 static inline float sigmoid(float x){return 1.0f/(1.0f+fast_exp(-x));}
 static inline float softplus(float x){return x>20.0f?x:log1pf(fast_exp(x));}
+static int g_fast_silu = 0;
 static inline float32x4_t vexp2_f(float32x4_t x){
     float v[4]; vst1q_f32(v,x);
     for(int i=0;i<4;i++) v[i]=exp2f(v[i]);
     return vld1q_f32(v);
 }
+static inline float32x4_t vexp2_neon(float32x4_t x){
+    x = vmaxq_f32(vdupq_n_f32(-126.0f), vminq_f32(vdupq_n_f32(60.0f), x));
+    float32x4_t n = vrndq_f32(x), f = vsubq_f32(x, n);
+    float32x4_t l = vmulq_f32(f, vdupq_n_f32(0.6931471805599453f));
+    float32x4_t l2 = vmulq_f32(l,l);
+    float32x4_t p = vfmaq_f32(vdupq_n_f32(1.0f), l, vdupq_n_f32(0.5f));
+    p = vfmaq_f32(p, l2, vdupq_n_f32(0.1666666666666667f));
+    p = vfmaq_f32(p, vmulq_f32(l2,l2), vdupq_n_f32(0.0416666666666667f));
+    p = vaddq_f32(p, l);
+    int32x4_t ei = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23);
+    return vmulq_f32(vreinterpretq_f32_s32(ei), p);
+}
 static inline float32x4_t vsigmoid_fast(float32x4_t x){
-    return vdupq_n_f32(1.0f)/(vdupq_n_f32(1.0f)+vexp2_f(vmulq_f32(vnegq_f32(x),vdupq_n_f32(LT))));
+    float32x4_t e;
+    if(g_fast_silu) e = vexp2_neon(vmulq_f32(vnegq_f32(x), vdupq_n_f32(LT)));
+    else            e = vexp2_f(vmulq_f32(vnegq_f32(x), vdupq_n_f32(LT)));
+    float32x4_t d = vaddq_f32(vdupq_n_f32(1.0f), e);
+    if(g_fast_silu){
+        float32x4_t r = vrecpeq_f32(d);
+        r = vmulq_f32(r, vrecpsq_f32(d, r));
+        return vmulq_f32(r, vrecpsq_f32(d, r));
+    }
+    return vdupq_n_f32(1.0f)/d;
 }
 static inline float32x4_t vsilu_fast(float32x4_t x){return vmulq_f32(x,vsigmoid_fast(x));}
 static float *load_f32(const char *dir,const char *name,size_t n){
@@ -108,34 +130,35 @@ static void gdn_single(const float *mqkv,const float *z,const float *b,const flo
             float *cp=core+(t*H+h)*D;
             if(use_neon){
                 float32x4_t vrq=vdupq_n_f32(rq),vrk=vdupq_n_f32(rk);
-                float32x4_t vn[D/4],vpred[D/4],edv=vdupq_n_f32(ed);
+                float32x4_t vn[D/4],vpred[D/4],qs[D/4],edv=vdupq_n_f32(ed);
+                float qk=0;
                 for(int d=0;d<D/4;d++){
                     vst1q_f32(q+d*4,vmulq_f32(vld1q_f32(q+d*4),vrq));
                     vst1q_f32(k+d*4,vmulq_f32(vld1q_f32(k+d*4),vrk));
-                    vpred[d]=vdupq_n_f32(0.0f);
+                    vpred[d]=vdupq_n_f32(0.0f); qs[d]=vdupq_n_f32(0.0f);
                 }
+                for(int d=0;d<D;d++) qk+=q[d]*k[d];
+                // core = q^T S_new = ed*(q^T S_old) + beta*(q.k)*vn, fused in pass 1
                 for(int aa=0;aa<D;aa++){
-                    float32x4_t kv=vdupq_n_f32(ed*k[aa]);
+                    float32x4_t kv=vdupq_n_f32(ed*k[aa]), qa=vdupq_n_f32(q[aa]);
                     const float *Sa=Sh+aa*D;
-                    for(int d=0;d<D/4;d++) vpred[d]=vfmaq_f32(vpred[d],kv,vld1q_f32(Sa+d*4));
+                    for(int d=0;d<D/4;d++){
+                        float32x4_t sv=vld1q_f32(Sa+d*4);
+                        vpred[d]=vfmaq_f32(vpred[d],kv,sv);
+                        qs[d]=vfmaq_f32(qs[d],qa,sv);
+                    }
                 }
-                for(int d=0;d<D/4;d++) vn[d]=vsubq_f32(vld1q_f32(v0+d*4),vpred[d]);
+                float32x4_t bqk=vdupq_n_f32(beta*qk);
+                for(int d=0;d<D/4;d++){
+                    vn[d]=vsubq_f32(vld1q_f32(v0+d*4),vpred[d]);
+                    vst1q_f32(cp+d*4,vfmaq_f32(vmulq_f32(edv,qs[d]),bqk,vn[d]));
+                }
                 for(int aa=0;aa<D;aa++){
                     float32x4_t ka=vdupq_n_f32(beta*k[aa]);
                     float *Sa=Sh+aa*D;
                     for(int d=0;d<D/4;d++){
                         float32x4_t nrow=vfmaq_f32(vmulq_f32(edv,vld1q_f32(Sa+d*4)),ka,vn[d]);
                         vst1q_f32(Sa+d*4,nrow);
-                    }
-                }
-                // recompute core from final Sh (core = q^T S_new)
-                memset(cp,0,D*sizeof(float));
-                for(int aa=0;aa<D;aa++){
-                    float32x4_t qa=vdupq_n_f32(q[aa]);
-                    const float *Sa=Sh+aa*D;
-                    for(int d=0;d<D/4;d++){
-                        float32x4_t acc=vld1q_f32(cp+d*4);
-                        vst1q_f32(cp+d*4,vfmaq_f32(acc,qa,vld1q_f32(Sa+d*4)));
                     }
                 }
             } else {
@@ -349,6 +372,7 @@ int main(int argc,char **argv){
     if(argc<2){printf("usage: %s <data_dir> [runs]\n",argv[0]);return 1;}
     const char *dir=argv[1];
     int NRUN=argc>2?atoi(argv[2]):5;
+    g_fast_silu = (getenv("E72_FAST_SILU") != NULL);
     float *qkv=load_f32(dir,"qkv_raw",(size_t)M*QKV);
     float *z=load_f32(dir,"z",(size_t)M*HID);
     float *b=load_f32(dir,"b",(size_t)M*H);
@@ -362,7 +386,7 @@ int main(int argc,char **argv){
     float *mqkv=(float*)malloc((size_t)M*QKV*sizeof(float));
     float *conv_hist=(float*)calloc(3*QKV,sizeof(float));
     Sc sc; sc_init(&sc,MAXCH);
-    printf("E7.2 GDN-CPU-BENCH runs=%d threads=%d\n",NRUN,omp_get_max_threads());fflush(stdout);
+    printf("E7.2 GDN-CPU-BENCH runs=%d threads=%d fast_silu=%d\n",NRUN,omp_get_max_threads(),g_fast_silu);fflush(stdout);
     const char *names[]={"s1","n1","b16","b32","b64","b128"};
     const int chunks[]={1,1,16,32,64,128};
     for(int m=0;m<6;m++){
@@ -393,6 +417,19 @@ int main(int argc,char **argv){
             f=fopen(p,"wb"); if(f){fwrite(state,sizeof(float),(size_t)H*D*D,f);fclose(f);}
         }
         double med=median(ms,NRUN),p95=ms[NRUN-1];
+        if(m==1 && getenv("E72_PROF")){
+            double tc=0, tn=0;
+            for(int r=0;r<3;r++){
+                double t0=now_ms(); conv_pre(qkv,wc,mqkv); tc+=now_ms()-t0;
+                t0=now_ms();
+                #pragma omp parallel for schedule(static)
+                for(int t=0;t<M;t++) for(int h=0;h<H;h++)
+                    norm_gate_row(mqkv+(t*H+h)*D, z+(t*H+h)*D, nw);
+                tn+=now_ms()-t0;
+            }
+            printf("E72-PROF conv=%.2f ms norm_gate=%.2f ms state_recur~%.2f ms\n",
+                   tc/3, tn/3, med - tc/3 - tn/3);
+        }
         double c_out=cosine(core,ref_normed,(size_t)M*HID);
         double c_st=cosine(state,ref_state,(size_t)H*D*D);
         double d_st=maxdiff(state,ref_state,(size_t)H*D*D);
