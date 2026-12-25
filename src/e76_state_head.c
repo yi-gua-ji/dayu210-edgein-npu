@@ -115,7 +115,7 @@ int main(int argc,char**argv){
     FILE *f=fopen(argv[2],"rb"); if(!f){printf("missing audio embed\n");return 1;}
     if(fread(feats,sizeof(float),(size_t)SV*DHID,f)!=(size_t)SV*DHID){printf("short audio embed\n");return 1;}
     fclose(f);
-    int playing=0, since=0, since_bc=5;
+    int playing=0, since=0, since_bc=0;
     float out[8]; sh_forward(&sh,feats,playing,since,since_bc,out);
     float pr[6], mx=-1e30f,sum=0;
     for(int i=0;i<6;i++) if(out[i]>mx)mx=out[i];

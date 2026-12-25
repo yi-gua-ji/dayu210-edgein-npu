@@ -133,7 +133,7 @@ int main(int argc, char **argv){
             } else if(osz==2)for(int i=0;i<AUDIO_OUT;i++)emb[i]=half2f(((unsigned short*)aomem->virt_addr)[i]);
             else memcpy(emb,aomem->virt_addr,AUDIO_OUT*sizeof(float));
             float out8[8],pr[6],mx=-1e30f,sum=0;
-            sh_forward(&sh,emb,g_playing,g_since_play,g_silence,out8);
+            sh_forward(&sh,emb,g_playing,g_since_play,0,out8);
             free(emb);
             for(int i=0;i<6;i++){if(out8[i]>mx)mx=out8[i];}
             for(int i=0;i<6;i++){pr[i]=expf(out8[i]-mx);sum+=pr[i];}

@@ -740,7 +740,9 @@ static void forward_chunk(Layer *L, Session *S, const float *x_in, float *h, flo
     size_t o_out[1] = {(size_t)M*HID};
     float *xc = x_buf, *xn = x_alt;
     memcpy(xc, x_in, M * HID * sizeof(float));
-    for (int i = 0; i < NL; i++) {
+    int depth = getenv("E4B_DEPTH") ? atoi(getenv("E4B_DEPTH")) : NL;
+    if (depth < 1 || depth > NL) depth = NL;
+    for (int i = 0; i < depth; i++) {
         g_cur_layer = i;
         char tag[32], n[64]; snprintf(tag, sizeof(tag), "L%02d_", i);
         if (lazy) {
