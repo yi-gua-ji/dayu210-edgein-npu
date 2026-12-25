@@ -120,7 +120,8 @@ int main(int argc, char **argv) {
     int delay_us = argc > 6 ? atoi(argv[6]) : 0;
     if (io_mode < 0 || io_mode > 2 || core < 0 || core > 5) return 1;
 
-    int bad = 0, first_bad = -1, first_out = -1, max_diff = 0, first_off = -1;
+    int bad = 0, first_bad = -1, first_out = -1, first_off = -1;
+    int max_byte_diff = 0, max_i8_diff = 0, first_i8_diff = 0;
     for (int it = 0; it < iters; it++) {
         if (it == 0 || reinit) {
             if (setup(path, io_mode, core, it)) return 2;
@@ -145,21 +146,31 @@ int main(int argc, char **argv) {
                 memcpy(ref[j], cur, obytes[j]);
                 printf("REF out=%d crc=%08x\n", j, fnv1a(cur, obytes[j]));
             } else {
-                int diff = 0, first_k = -1;
+                int diff = 0, first_k = -1, loc_bd = 0, loc_sd = 0;
                 for (size_t k = 0; k < obytes[j]; k++) {
-                    int d = (int)cur[k] - (int)ref[j][k];
-                    if (d != 0) {
+                    int bd = (int)cur[k] - (int)ref[j][k];
+                    if (bd != 0) {
                         diff++;
                         if (first_k < 0) first_k = (int)k;
-                        int ad = d < 0 ? -d : d;
-                        if (ad > max_diff) max_diff = ad;
+                        int abd = bd < 0 ? -bd : bd;
+                        if (abd > loc_bd) loc_bd = abd;
+                        int sd = (int)(int8_t)cur[k] - (int)(int8_t)ref[j][k];
+                        int asd = sd < 0 ? -sd : sd;
+                        if (asd > loc_sd) loc_sd = asd;
                     }
                 }
                 if (diff) {
                     bad_it = 1;
-                    if (first_bad < 0) { first_bad = it; first_out = j; first_off = first_k; }
-                    printf("DIFF it=%d out=%d bytes=%d/%zu first_off=%d crc=%08x ref=%08x\n",
-                           it, j, diff, obytes[j], first_k, fnv1a(cur, obytes[j]), fnv1a(ref[j], obytes[j]));
+                    if (first_bad < 0) {
+                        first_bad = it; first_out = j; first_off = first_k;
+                        int sd0 = (int)(int8_t)cur[first_k] - (int)(int8_t)ref[j][first_k];
+                        first_i8_diff = sd0 < 0 ? -sd0 : sd0;
+                    }
+                    if (loc_bd > max_byte_diff) max_byte_diff = loc_bd;
+                    if (loc_sd > max_i8_diff) max_i8_diff = loc_sd;
+                    printf("DIFF it=%d out=%d bytes=%d/%zu first_off=%d byte_max=%d signed_i8_max=%d crc=%08x ref=%08x\n",
+                           it, j, diff, obytes[j], first_k, loc_bd, loc_sd,
+                           fnv1a(cur, obytes[j]), fnv1a(ref[j], obytes[j]));
                     fflush(stdout);
                 }
             }
@@ -168,8 +179,10 @@ int main(int argc, char **argv) {
         if (bad_it) bad++;
     }
     release_ctx();
-    printf("SUMMARY io=%d core=%s iters=%d bad_iters=%d first_bad=%d first_out=%d first_off=%d max_abs_i8_diff=%d\n",
-           io_mode, core_name(core), iters, bad, first_bad, first_out, first_off, max_diff);
+    printf("SUMMARY io=%d core=%s iters=%d bad_iters=%d first_bad=%d first_out=%d first_off=%d "
+           "first_signed_i8_diff=%d max_signed_i8_diff=%d max_byte_diff=%d\n",
+           io_mode, core_name(core), iters, bad, first_bad, first_out, first_off,
+           first_i8_diff, max_i8_diff, max_byte_diff);
     fflush(stdout);
     return 0;
 }
