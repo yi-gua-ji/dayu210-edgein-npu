@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DAYU210 · NPU 利用率与 CPU/NPU 异构映射直观讲解</title>
+<style>
+:root{
+  --bg:#0b1020; --panel:#131b33; --panel2:#1a2543; --line:#2b3a63;
+  --txt:#e8eefc; --mut:#9fb0d4; --acc:#4ea8ff; --acc2:#38d39f;
+  --warn:#ffb84d; --bad:#ff6b7a; --purple:#b48cff;
+}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1200px 600px at 20% -10%,#1b2c56 0%,var(--bg) 60%);color:var(--txt);
+  font:14px/1.65 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:1320px;margin:0 auto;padding:32px 24px 80px}
+h1{font-size:30px;margin:0 0 8px;letter-spacing:.5px}
+h1 span{color:var(--acc)}
+.sub{color:var(--mut);margin-bottom:24px}
+.badge{display:inline-block;padding:2px 9px;border-radius:20px;font-size:12px;font-weight:600;border:1px solid var(--line);background:var(--panel2);margin-right:6px}
+.badge.ok{color:var(--acc2);border-color:#245f4c}
+.badge.warn{color:var(--warn);border-color:#6b4d1f}
+.badge.bad{color:var(--bad);border-color:#6b2b35}
+.badge.info{color:var(--acc);border-color:#244d78}
+
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:14px;margin-bottom:26px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;position:relative;overflow:hidden}
+.kpi::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--acc)}
+.kpi.g::before{background:var(--acc2)} .kpi.w::before{background:var(--warn)} .kpi.p::before{background:var(--purple)} .kpi.b::before{background:var(--bad)}
+.kpi .lbl{color:var(--mut);font-size:12px}
+.kpi .val{font-size:26px;font-weight:700;margin:4px 0 2px}
+.kpi .note{font-size:12px;color:var(--mut)}
+
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px}
+.tab{background:var(--panel);border:1px solid var(--line);color:var(--mut);padding:9px 17px;border-radius:10px;cursor:pointer;transition:.15s;font-weight:600}
+.tab:hover{color:var(--txt);border-color:var(--acc)}
+.tab.active{background:var(--acc);color:#07142b;border-color:var(--acc)}
+.view{display:none}
+.view.active{display:block}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:22px 24px;margin-bottom:18px}
+.card h2{margin:0 0 4px;font-size:19px}
+.card .desc{color:var(--mut);font-size:13px;margin-bottom:18px}
+
+/* gantt */
+.ctrl{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:16px}
+.btn{background:var(--panel2);border:1px solid var(--line);color:var(--txt);padding:7px 14px;border-radius:9px;cursor:pointer;font-weight:600;font-size:13px}
+.btn:hover{border-color:var(--acc)}
+.btn.on{background:var(--acc);color:#07142b;border-color:var(--acc)}
+.lane{display:grid;grid-template-columns:90px 1fr;align-items:center;margin:10px 0;gap:10px}
+.lane .name{font-weight:700;font-size:13px}
+.lane.npu .name{color:var(--acc)} .lane.cpu .name{color:var(--warn)}
+.track{position:relative;height:48px;background:#0d142a;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.seg{position:absolute;top:4px;bottom:4px;border-radius:7px;display:flex;align-items:center;justify-content:center;
+  font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden;transition:filter .2s,box-shadow .2s,opacity .2s}
+.seg.npu{background:linear-gradient(180deg,#2467b8,#174d90);border:1px solid #3e8be0;color:#dceeff}
+.seg.cpu{background:linear-gradient(180deg,#a86c1e,#7e4e14);border:1px solid #d99031;color:#fff1d6}
+.seg.dim{opacity:.28}
+.seg.hot{filter:brightness(1.35);box-shadow:0 0 18px rgba(78,168,255,.8);z-index:3}
+.seg.cpu.hot{box-shadow:0 0 18px rgba(255,184,77,.8)}
+.cursor{position:absolute;top:0;bottom:0;width:2px;background:#fff;box-shadow:0 0 10px #fff;z-index:5;pointer-events:none}
+.readout{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-top:14px;padding:12px 14px;border-radius:10px;background:#0e1730;border:1px solid var(--line);font-size:13px}
+.readout .dot{width:10px;height:10px;border-radius:50%;display:inline-block;margin-right:6px}
+.idle{color:var(--bad);font-weight:700}
+.busy{color:var(--acc2);font-weight:700}
+.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--mut);margin-top:10px}
+.legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+
+/* bars */
+.barrow{display:grid;grid-template-columns:250px 1fr 110px;align-items:center;gap:12px;margin:12px 0}
+.barrow .lbl{font-size:13px}
+.barrow .lbl small{display:block;color:var(--mut);font-size:11px}
+.bar{height:22px;background:#0d142a;border:1px solid var(--line);border-radius:6px;position:relative;overflow:hidden}
+.bar .fill{height:100%;border-radius:5px;background:linear-gradient(90deg,#1f5fa8,#4ea8ff);transition:width .4s}
+.bar .fill.g{background:linear-gradient(90deg,#1d7a5d,#38d39f)}
+.bar .fill.w{background:linear-gradient(90deg,#a86c1e,#ffb84d)}
+.bar .fill.b{background:linear-gradient(90deg,#a03b48,#ff6b7a)}
+.bar .fill.p{background:linear-gradient(90deg,#6d4fb0,#b48cff)}
+.barrow .num{text-align:right;font-weight:700;font-size:13px}
+.note{background:#0e1730;border:1px solid var(--line);border-left:3px solid var(--acc);border-radius:9px;padding:12px 15px;color:var(--mut);font-size:13px;margin-top:14px}
+.note b{color:var(--txt)}
+
+/* op cards */
+.groups{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:16px}
+.group{background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:16px}
+.group h3{margin:0 0 4px;font-size:16px}
+.group .gdesc{font-size:12px;color:var(--mut);margin-bottom:12px}
+.op{background:#0e1730;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:8px;cursor:pointer;transition:.15s}
+.op:hover{border-color:var(--acc)}
+.op .ot{display:flex;justify-content:space-between;align-items:center;font-weight:600;font-size:13px}
+.op .ot span:last-child{font-size:11px;color:var(--mut);font-weight:500}
+.op .od{display:none;color:var(--mut);font-size:12px;margin-top:8px;border-top:1px dashed var(--line);padding-top:8px}
+.op.open .od{display:block}
+.op .od b{color:var(--txt)}
+.tag{font-size:10px;padding:2px 7px;border-radius:5px;font-weight:700;margin-left:6px}
+.tag.npu{background:#143660;color:#8cc8ff} .tag.must{background:#5a2b22;color:#ffb19e} .tag.cheap{background:#5a431b;color:#ffd48a}
+
+/* reuse visual */
+.reuse{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:760px){.reuse{grid-template-columns:1fr}.barrow{grid-template-columns:150px 1fr 90px}}
+.rb{background:#0e1730;border:1px solid var(--line);border-radius:12px;padding:16px}
+.rb h3{margin:0 0 10px;font-size:15px}
+.mats{display:flex;align-items:center;gap:10px;justify-content:center;min-height:110px}
+.mat{display:grid;gap:2px;border:2px solid var(--line);border-radius:6px;padding:4px;background:#0a1124}
+.cell{width:12px;height:12px;border-radius:2px;background:#294065}
+.cell.on{background:var(--acc2)}
+.cell.w{background:#3e8be0}
+.wbox{display:grid;gap:2px;border:2px solid #3e8be0;border-radius:6px;padding:4px;background:#0a1124}
+.rb .cap{text-align:center;color:var(--mut);font-size:12px;margin-top:8px}
+.rb .cap b{color:var(--acc2)}
+.levers{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}
+.lv{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:15px 16px}
+.lv .rank{font-size:11px;color:var(--acc);font-weight:700;letter-spacing:1px}
+.lv h4{margin:6px 0;font-size:15px}
+.lv p{margin:0;color:var(--mut);font-size:12px}
+.lv .gain{margin-top:10px;font-size:12px;color:var(--acc2);font-weight:700}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>DAYU210 · <span>NPU 利用率与 CPU/NPU 异构映射</span> 直观讲解</h1>
+<div class="sub">基于自研 Runtime 实测数据（RK3588S · RKNPU 0.9.8 · W8A8 · M=64 · 三核）　<span class="badge info">单文件交互</span><span class="badge ok">全部板端实测</span></div>
+
+<div class="kpis">
+  <div class="kpi b"><div class="lbl">RK3588 标称 INT8 峰值</div><div class="val">6.0 TOPS</div><div class="note">理论值，真实模型难达到</div></div>
+  <div class="kpi w"><div class="lbl">24 层实测 NPU 有效算力</div><div class="val">0.641 TOPS</div><div class="note">标称利用率仅 10.7%</div></div>
+  <div class="kpi g"><div class="lbl">相对 E1 同 M=64 单 GEMM</div><div class="val">95%</div><div class="note">0.641 / 0.673 TOPS，其实不低</div></div>
+  <div class="kpi"><div class="lbl">单层时间：NPU / CPU</div><div class="val">14.1 / 6.7 ms</div><div class="note">严格串行，一端忙一端空</div></div>
+  <div class="kpi p"><div class="lbl">大投影已在 NPU</div><div class="val">96 个子图</div><div class="note">全部 GEMM 已映射 NPU</div></div>
+</div>
+
+<div class="tabs">
+  <div class="tab active" data-v="pipe">① 流水线动画：为什么空转</div>
+  <div class="tab" data-v="util">② 利用率对比：到底低在哪</div>
+  <div class="tab" data-v="ops">③ 算子归属：哪些必须 CPU</div>
+  <div class="tab" data-v="lever">④ 权重复用与提升路径</div>
+</div>
+
+<!-- ============ VIEW 1: PIPELINE ============ -->
+<div class="view active" id="pipe">
+<div class="card">
+  <h2>单序列一层的时间轴（M=64，三核，共 20.76 ms）</h2>
+  <div class="desc">点击播放，观察游标扫过时 <b>NPU 泳道</b> 与 <b>CPU 泳道</b> 交替亮起、另一条始终空着——这就是「利用率低」最直观的原因。</div>
+  <div class="ctrl">
+    <button class="btn on" id="play">▶ 播放 / 暂停</button>
+    <button class="btn" id="reset">↺ 重置</button>
+    <button class="btn" id="modeSingle">单流串行（当前实测）</button>
+    <button class="btn" id="modeDual">双流交错（batch=2 示意）</button>
+    <span class="badge info" id="speedTag">速度 1×</span>
+  </div>
+  <div class="lane npu"><div class="name" id="lblA">NPU 泳道</div><div class="track" id="trkA"></div></div>
+  <div class="lane cpu"><div class="name" id="lblB">CPU 泳道</div><div class="track" id="trkB"></div></div>
+  <div class="lane cpu" id="laneC" style="display:none"><div class="name">序列 B · CPU</div><div class="track" id="trkC"></div></div>
+  <div class="legend">
+    <span><i style="background:#3e8be0"></i>NPU W8A8 GEMM（14.11 ms）</span>
+    <span><i style="background:#d99031"></i>CPU 内核 + 编解码（6.65 ms）</span>
+    <span><i style="background:#fff;box-shadow:0 0 8px #fff"></i>当前时刻游标</span>
+  </div>
+  <div class="readout" id="readout"></div>
+  <div class="note"><b>依赖链是严格串行的：</b>ln1 → NPU qkv → CPU GDN 递推 → NPU o → ln2 → NPU mlp_up → CPU SiLU → NPU mlp_down → 下一层。下一阶段的输入依赖上一阶段的输出，GDN 的 4 个 chunk 又因 recurrent state 必须顺序执行，所以单序列下不存在可重叠的独立分支。</div>
+</div>
+</div>
+
+<!-- ============ VIEW 2: UTILIZATION ============ -->
+<div class="view" id="util">
+<div class="card">
+  <h2>把「利用率」放到同一把尺子上</h2>
+  <div class="desc">同一个数字 0.641 TOPS，相对理论峰值很低，相对同形状实测峰值却已达 95%。关键要选对参照系。</div>
+  <div class="barrow"><div class="lbl">RK3588 标称 INT8<small>理论峰值</small></div><div class="bar"><div class="fill b" style="width:100%"></div></div><div class="num">6.000 TOPS</div></div>
+  <div class="barrow"><div class="lbl">E1 单 GEMM · M=256<small>三核，W8A8 实测可达上限</small></div><div class="bar"><div class="fill g" style="width:16.1%"></div></div><div class="num">0.964 TOPS</div></div>
+  <div class="barrow"><div class="lbl">E1 单 GEMM · M=64<small>同批量单算子上限</small></div><div class="bar"><div class="fill g" style="width:11.2%"></div></div><div class="num">0.673 TOPS</div></div>
+  <div class="barrow"><div class="lbl">24 层完整模型 NPU<small>纯 rknn_run 291.3 ms / 186.7 GFLOP</small></div><div class="bar"><div class="fill" style="width:10.7%"></div></div><div class="num">0.641 TOPS</div></div>
+  <div class="barrow"><div class="lbl">LM Head · 32 分片<small>N=7760，独立探针</small></div><div class="bar"><div class="fill p" style="width:11.9%"></div></div><div class="num">0.715 TOPS</div></div>
+  <div class="barrow"><div class="lbl">LM Head · 整块<small>N=248320，权重切分失效</small></div><div class="bar"><div class="fill w" style="width:2.2%"></div></div><div class="num">0.130 TOPS</div></div>
+  <div class="note"><b>结论：</b>24 层 NPU 的 0.641 TOPS 已经达到 E1 同 M=64 单 GEMM 上限的 <b>95%</b>，说明我们没有「把 NPU 跑坏」；自由的 6 TOPS 与 0.964 TOPS 之间约 6 倍差距，来自 <b>M=64 小批量</b>（M=256 才 +43%）和 <b>CPU/NPU 各占一端串行</b>。</div>
+</div>
+<div class="card">
+  <h2>498.3 ms 到底花在哪里（24 层，三核）</h2>
+  <div class="barrow"><div class="lbl">纯 NPU 执行<small>96 次 rknn_run</small></div><div class="bar"><div class="fill" style="width:58.5%"></div></div><div class="num">291.3 ms</div></div>
+  <div class="barrow"><div class="lbl">INT8 反/量化<small>CPU 搬运与转换</small></div><div class="bar"><div class="fill w" style="width:9.5%"></div></div><div class="num">47.3 ms</div></div>
+  <div class="barrow"><div class="lbl">CPU 内核<small>GDN 递推 / SDPA / SiLU / Norm</small></div><div class="bar"><div class="fill p" style="width:32%"></div></div><div class="num">159.7 ms</div></div>
+  <div class="note"><b>注意：</b>这还没算 LM Head 的 195.9 ms（其中约 105 ms 是 INT8→float32 反量化与 63.6 MB logits 拼装）。加上后端到端 694.2 ms / 64 token = <b>92.2 tok/s</b>，仍高于 RKLLM 的 89.5 tok/s。</div>
+</div>
+</div>
+
+<!-- ============ VIEW 3: OPS ============ -->
+<div class="view" id="ops">
+<div class="card">
+  <h2>点击任意算子，看它为什么在那里</h2>
+  <div class="desc">先澄清：<b>计算量最大的矩阵投影早已全部在 NPU</b>；留在 CPU 的是「有状态递推」与「低算术强度逐元素」，出于静态图与开销考虑，不是不能算。</div>
+  <div class="groups">
+    <div class="group">
+      <h3 style="color:var(--acc)">✅ 已在 NPU（大矩阵 GEMM）</h3>
+      <div class="gdesc">96 个 W8A8 RKNN 子图，占全部大 FLOP</div>
+      <div class="op"><div class="ot"><span>linear_attn.in_proj_a/b/qkv/z<span class="tag npu">NPU</span></span><span>点击展开</span></div><div class="od"><b>为什么在 NPU：</b>4 个大投影（含 6144×2048），算术强度高，W8A8 正好发挥 MAC 阵列。<b>占 linear 层 NPU 时间约 2.5 ms/层。</b></div></div>
+      <div class="op"><div class="ot"><span>linear_attn.out_proj<span class="tag npu">NPU</span></span><span>点击展开</span></div><div class="od"><b>为什么在 NPU：</b>2048×2048 投影，把 GDN 输出映回隐藏空间，紧接 CPU 递推之后。</div></div>
+      <div class="op"><div class="ot"><span>full_attn.q / k / v / o_proj<span class="tag npu">NPU</span></span><span>点击展开</span></div><div class="od"><b>为什么在 NPU：</b>q_proj 4096×2048（含 query+gate 交错），k/v 各 512×2048，o_proj 2048×2048；RoPE/SDPA 才在 CPU。</div></div>
+      <div class="op"><div class="ot"><span>MLP gate / up / down_proj<span class="tag npu">NPU</span></span><span>点击展开</span></div><div class="od"><b>为什么在 NPU：</b>单层最大算力来源（gate+up 各 6144×2048，down 2048×6144），占 NPU 时间约 10 ms/层。</div></div>
+      <div class="op"><div class="ot"><span>LM Head（32 分片）<span class="tag npu">NPU</span></span><span>点击展开</span></div><div class="od"><b>关键优化：</b>整块 N=248320 时 RKNN 权重切分失效（0.130 TOPS / 503 ms）；切 32 片 N=7760 后恢复 <b>0.715 TOPS / 91 ms</b>，精度不变（logits_cos 0.9995）。</div></div>
+    </div>
+    <div class="group">
+      <h3 style="color:var(--bad)">⚠️ CPU：有状态 / 动态形状</h3>
+      <div class="gdesc">RKNN 是静态图、无状态模型，这是硬约束</div>
+      <div class="op"><div class="ot"><span>GDN chunk delta rule + S_new<span class="tag must">必须 CPU</span></span><span>点击展开</span></div><div class="od"><b>为什么：</b>每层维护 16×128×128 = 262144 个 float 递归状态，4 个 chunk 严格串行；WY 递推、cumsum decay 是时序依赖，静态 RKNN 图无法表达「上一步状态作下一步输入」。<br><b>成本：</b>39.45 ms/层（M=256）；M=64 约 4.8 ms/层。精度 cosine=1.000000。</div></div>
+      <div class="op"><div class="ot"><span>Conv1d(k=4) 3-tap 历史<span class="tag must">必须 CPU</span></span><span>点击展开</span></div><div class="od"><b>为什么：</b>需要跨调用保存最近 3 个 token 的 6144 维 Activation 滑动窗口，并做逐通道 SiLU；状态随流式输入滚动。已用 NEON 权重预转置优化。</div></div>
+      <div class="op"><div class="ot"><span>KV Cache + RoPE 位置偏移<span class="tag must">必须 CPU</span></span><span>点击展开</span></div><div class="od"><b>为什么：</b>6 层 full_attention 的 K/V 长度随上下文增长，位置编码按全局 token 索引动态计算；当前用 26.87 ms/层（M=256）的朴素因果 SDPA，长上下文需改 FlashAttention 分块。</div></div>
+    </div>
+    <div class="group">
+      <h3 style="color:var(--warn)">💡 CPU：低算术强度，搬 NPU 不划算</h3>
+      <div class="gdesc">不是不能，是搬过去更慢</div>
+      <div class="op"><div class="ot"><span>Qwen3_5RMSNorm + 残差<span class="tag cheap">不划算</span></span><span>点击展开</span></div><div class="od"><b>为什么：</b>逐元素平方和 + 归一化，M=64 下几乎没有矩阵运算，CPU NEON 已压到 ~0.3 ms/层；搬 NPU 需额外一次 INT8 量化/反量化 + rknn_run 启动开销。已做 <code>rmsnorm_quant8</code> 融合省去 float 中间缓冲。</div></div>
+      <div class="op"><div class="ot"><span>SiLU · sigmoid 门控<span class="tag cheap">不划算</span></span><span>点击展开</span></div><div class="od"><b>为什么：</b>纯逐元素函数，5 次多项式 + 2 步 Newton 的 NEON 向量化后仅 0.65 ms/层（原朴素单线程 7.1 ms）。</div></div>
+      <div class="op"><div class="ot"><span>INT8 量化 / 反量化<span class="tag cheap">CPU 搬运</span></span><span>点击展开</span></div><div class="od"><b>为什么：</b>每个 RKNN 子图前后必须做 float32↔INT8，8 路 NEON 并行。<b>代价：</b>47.3 ms / 24 层；必须用 <code>vrndaq_f32</code>（最近半数远离零），用 <code>vrndq_f32</code> 会截断并导致 cos_final 0.94→0.55。</div></div>
+    </div>
+  </div>
+</div>
+</div>
+
+<!-- ============ VIEW 4: REUSE & LEVERS ============ -->
+<div class="view" id="lever">
+<div class="card">
+  <h2>为什么 M=64 让 NPU「吃不饱」：权重复用窗口</h2>
+  <div class="desc">同一份权重 W 从 DDR 读一次，只能与 M 行激活相乘。M 越小，读权重的时间摊到每个 token 上就越多。</div>
+  <div class="reuse">
+    <div class="rb">
+      <h3>M = 64（当前 prefill）</h3>
+      <div class="mats">
+        <div class="mat" id="act64"></div>
+        <div style="font-size:22px;color:var(--mut)">×</div>
+        <div class="wbox" id="w64"></div>
+      </div>
+      <div class="cap">读一次权重 → 只算 <b>64</b> 行激活　|　0.673 TOPS</div>
+    </div>
+    <div class="rb">
+      <h3>M = 256（E1 峰值批量）</h3>
+      <div class="mats">
+        <div class="mat" id="act256"></div>
+        <div style="font-size:22px;color:var(--mut)">×</div>
+        <div class="wbox" id="w256"></div>
+      </div>
+      <div class="cap">读同一份权重 → 算 <b>256</b> 行激活　|　0.964 TOPS（+43%）</div>
+    </div>
+  </div>
+  <div class="note"><b>但直接放大批量并不白拿：</b>M=256 时 GDN 状态递推成本涨 8.7×、朴素 SDPA 涨 15.8×（O(M²)），且 24 层持续负载下 NPU 还有约 1.39× 的调度/热开销，最终实测 132.7 tok/s 仅比 M=64 的 128.5 tok/s 快 3%。要兑现批量收益，必须先压低 CPU 侧状态递推。</div>
+</div>
+<div class="card">
+  <h2>提升 NPU 有效利用率的四个杠杆</h2>
+  <div class="levers">
+    <div class="lv"><div class="rank">LEVER 1 · P1</div><h4>NEON 手写 GDN 状态 GEMM</h4><p>16×128×128 状态更新是当前 CPU 最大热点（M=256 下 39.45 ms/层 ×18）。手写分块 NEON GEMM + 半精度状态可压到 ≤10 ms/层。</p><div class="gain">解锁 M=128/256 批量收益的前提</div></div>
+    <div class="lv"><div class="rank">LEVER 2 · P1</div><h4>双流交错（batch &gt; 1）</h4><p>单序列依赖链严格串行无法重叠；两条独立序列交错提交，可让一条走 CPU 内核时另一条占满 NPU 泳道。</p><div class="gain">NPU 泳道占用 68% → 接近满载</div></div>
+    <div class="lv"><div class="rank">LEVER 3 · P2</div><h4>分块 SDPA + 融合大 GEMM</h4><p>FlashAttention 分块把 O(M²) 降访存；拼接 gate+up 权重成 12288 宽单 GEMM 减少子图数与启动开销；LM Head 固定 32 分片。</p><div class="gain">减少 CPU 时间 + 减少 quant/dequant 次数</div></div>
+    <div class="lv"><div class="rank">LEVER 4 · P2</div><h4>M=1 Decode 重新映射</h4><p>自回归 decode 时 GEMM 退化为访存带宽受限，NPU 小矩阵启动开销大；需实测 CPU NEON GEMV vs NPU，重新决定算子放置。</p><div class="gain">决定真实生成速度（不同于 prefill）</div></div>
+  </div>
+  <div class="note"><b>一句话总结：</b>NPU 已承担全部大矩阵乘法且达到同 M 单算子峰值的 95%；「10.7% 标称利用率」来自 M=64 小批量、CPU/NPU 严格串行、以及有状态递推与逐元素算子在当前静态图工具链下留 CPU 的现实选择。</div>
+</div>
+</div>
+
+</div>
+<script>
+// ---------- Gantt data: one layer, M=64, 3-core (sum NPU=14.11, CPU=6.65, total=20.76 ms) ----------
+var SEGS = [
+  {n:"ln1+quant", w:"CPU", t:0.60, d:"RMSNorm + INT8 量化"},
+  {n:"qkv GEMM",  w:"NPU", t:2.55, d:"in_proj a/b/qkv/z"},
+  {n:"GDN 递推",  w:"CPU", t:4.80, d:"conv + WY 递推 + 状态更新"},
+  {n:"o GEMM",    w:"NPU", t:1.40, d:"out_proj"},
+  {n:"ln2+quant", w:"CPU", t:0.60, d:"RMSNorm + INT8 量化"},
+  {n:"mlp_up",    w:"NPU", t:5.30, d:"gate + up 投影"},
+  {n:"SiLU",      w:"CPU", t:0.65, d:"NEON SiLU*up"},
+  {n:"mlp_down",  w:"NPU", t:4.86, d:"down 投影"}
+];
+var TOTAL = SEGS.reduce(function(s,x){return s+x.t},0);
+var NPU_SEGS = SEGS.filter(function(s){return s.w==="NPU"});
+var CPU_SEGS = SEGS.filter(function(s){return s.w==="CPU"});
+var DUAL_NPU = NPU_SEGS.concat(NPU_SEGS.map(function(s){return {n:"B·"+s.n,w:"NPU",t:s.t}}));
+var DUAL_CPU = CPU_SEGS.concat(CPU_SEGS.map(function(s){return {n:"B·"+s.n,w:"CPU",t:s.t}}));
+var TOTAL_DUAL = DUAL_NPU.reduce(function(s,x){return s+x.t},0);
+var dual = false, playing = true, cur = 0, last = 0;
+function curTotal(){ return dual ? TOTAL_DUAL : TOTAL; }
+function buildTrack(id, list, total){
+  var el = document.getElementById(id), html = "", acc = 0;
+  list.forEach(function(s,i){
+    var left = acc / total * 100, width = s.t / total * 100;
+    html += '<div class="seg '+(s.w==="NPU"?"npu":"cpu")+'" data-i="'+i+'" style="left:'+left+'%;width:'+width+'%" title="'+s.n+' · '+s.t.toFixed(2)+' ms">'+s.n+'</div>';
+    acc += s.t;
+  });
+  html += '<div class="cursor" id="cur-'+id+'" style="left:0%"></div>';
+  el.innerHTML = html;
+}
+function redraw(){
+  if(dual){ buildTrack("trkA",DUAL_NPU,TOTAL_DUAL); buildTrack("trkB",DUAL_CPU,TOTAL_DUAL); }
+  else { buildTrack("trkA",SEGS,TOTAL); buildTrack("trkB",SEGS,TOTAL); }
+  document.getElementById("lblA").textContent = dual ? "NPU 合并队列" : "NPU 泳道";
+  document.getElementById("lblB").textContent = dual ? "CPU 合并队列" : "CPU 泳道";
+}
+function activeIdx(list,t){
+  var acc=0;
+  for(var i=0;i<list.length;i++){ if(t>=acc && t<acc+list[i].t) return i; acc+=list[i].t; }
+  return -1;
+}
+function render(){
+  var T = curTotal(), pct = cur / T * 100;
+  ["trkA","trkB"].forEach(function(id){ var c=document.getElementById("cur-"+id); if(c) c.style.left=pct+"%"; });
+  var listA = dual ? DUAL_NPU : SEGS, listB = dual ? DUAL_CPU : SEGS;
+  var ia = activeIdx(listA,cur), ib = activeIdx(listB,cur);
+  document.querySelectorAll("#trkA .seg,#trkB .seg").forEach(function(e){
+    var id = e.parentNode.id, i = parseInt(e.getAttribute("data-i"),10);
+    var a = (id==="trkA" ? ia : ib) === i;
+    e.classList.remove("hot","dim"); e.classList.add(a ? "hot" : "dim");
+  });
+  var ro = '<span><b>t = '+cur.toFixed(2)+' ms</b> / '+T.toFixed(2)+' ms</span>';
+  if(dual){
+    ro += '<span class="busy">● NPU：'+(ia>=0?listA[ia].n:"—")+'</span>';
+    ro += '<span class="'+(ib>=0?"busy":"idle")+'">'+(ib>=0?"● CPU："+listB[ib].n:"○ CPU 空档（NPU 仍在算）")+'</span>';
+    ro += '<span class="badge ok">2 条序列：41.52 ms → 28.22 ms，NPU 占用 68% → 100%</span>';
+  } else {
+    var s = ia>=0 ? listA[ia] : listA[listA.length-1];
+    var npuBusy = s.w === "NPU", cpuBusy = s.w === "CPU";
+    ro += '<span class="'+(npuBusy?"busy":"idle")+'">'+(npuBusy?"● NPU 忙："+s.n:"○ NPU 空转（等 CPU "+s.n+"）")+'</span>';
+    ro += '<span class="'+(cpuBusy?"busy":"idle")+'">'+(cpuBusy?"● CPU 忙："+s.n:"○ CPU 空转（等 NPU "+s.n+"）")+'</span>';
+  }
+  document.getElementById("readout").innerHTML = ro;
+}
+function tick(ts){
+  if(!last) last = ts;
+  var dt = (ts - last) / 1000;
+  last = ts;
+  if(playing){ cur += dt * 6.0; if(cur > curTotal()) cur = 0; render(); }
+  requestAnimationFrame(tick);
+}
+redraw(); render(); requestAnimationFrame(tick);
+
+document.getElementById("play").onclick = function(){ playing = !playing; last = 0; };
+document.getElementById("reset").onclick = function(){ cur = 0; render(); };
+document.getElementById("modeSingle").onclick = function(){
+  dual = false; cur = 0; redraw(); render();
+  document.getElementById("modeSingle").classList.add("on");
+  document.getElementById("modeDual").classList.remove("on");
+};
+document.getElementById("modeDual").onclick = function(){
+  dual = true; cur = 0; redraw(); render();
+  document.getElementById("modeDual").classList.add("on");
+  document.getElementById("modeSingle").classList.remove("on");
+};
+document.querySelectorAll(".tab").forEach(function(t){
+  t.onclick = function(){
+    document.querySelectorAll(".tab").forEach(function(x){x.classList.remove("active")});
+    document.querySelectorAll(".view").forEach(function(x){x.classList.remove("active")});
+    t.classList.add("active");
+    document.getElementById(t.getAttribute("data-v")).classList.add("active");
+  };
+});
+document.querySelectorAll(".op").forEach(function(o){
+  o.onclick = function(){ o.classList.toggle("open"); };
+});
+// reuse matrix illustrations
+function mat(id, rows, cols, highlight){
+  var h = "";
+  for(var r=0;r<rows;r++) for(var c=0;c<cols;c++)
+    h += '<div class="cell '+(highlight && r<rows ? "on":"")+'"></div>';
+  var e = document.getElementById(id);
+  e.style.gridTemplateColumns = "repeat("+cols+",12px)";
+  e.innerHTML = h;
+}
+mat("act64", 8, 4, true); mat("w64", 8, 3, false);
+mat("act256", 8, 4, true); mat("w256", 8, 3, false);
+// show 4x more activation rows for M=256 via label density
+document.getElementById("act64").style.opacity = ".55";
+document.getElementById("act256").style.boxShadow = "0 0 14px rgba(56,211,159,.55)";
+</script>
+</body>
+</html>
