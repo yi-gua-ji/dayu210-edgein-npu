@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <arm_neon.h>
 #include "rknn_api.h"
+#include "e73_decision.h"
 
 #define NL 24
 #define H 16
@@ -381,9 +382,20 @@ int main(int argc,char **argv){
         printf("E7 STATE LOADED pos=%d dir=%s\n",pos,e7_load);fflush(stdout);
     }
     const int e7_fixed = (getenv("E7_FIXED_TOKENS") != NULL);
+    const int e7_early = (getenv("E7_EARLY_EXIT") != NULL);
+    Dec dec; float (*dec_hist)[DL][DHID] = NULL;
+    if(e7_early){
+        const char *dd = getenv("E7_DEC_DIR"); if(!dd) dd = "./decision";
+        if(dec_load(&dec, dd)){ printf("E7 DEC LOAD FAIL %s\n",dd); return 1; }
+        dec_hist = (float (*)[DL][DHID])calloc((size_t)DT*DL*DHID,sizeof(float));
+        printf("E7 DECISION LOADED dir=%s\n",dd); fflush(stdout);
+    }
+    const float dec_state[10] = {0.15f,0.25f,0.10f,0.05f,0.20f,0.15f,0.10f,0.05f,4.0f,3.0f};
+    const int force_listen = (getenv("E7_DEC_FORCE_LISTEN") != NULL);
     printf("E5.3 AUTOREGRESSIVE START ntok=%d core0=%d start=%d pos=%d\n",ntok,core0,cur_tok,pos);fflush(stdout);
     for(int step=0;step<ntok;step++){
         double t0=now_ms();
+        int skip_lm=0, slot=step%DT;
         if(e7_fixed) cur_tok=100+step;
         const unsigned short *er=embed+(size_t)cur_tok*HID;
         for(int d=0;d<HID;d++) x[d]=half2f(er[d]);
@@ -434,9 +446,29 @@ int main(int argc,char **argv){
                     break;
                 }
             }
+            if(e7_early && (i==8 || i==10 || i==12)){
+                int dl = (i==8)?0:((i==10)?1:2);
+                memcpy(dec_hist[slot][dl], x, DHID*sizeof(float));
+            }
+            if(e7_early && i==12){
+                float hidden[DT][DL][DHID], pr[3];
+                memcpy(hidden[0], dec_hist[slot],            (size_t)DL*DHID*sizeof(float));
+                memcpy(hidden[1], dec_hist[(slot+2)%DT],    (size_t)DL*DHID*sizeof(float));
+                memcpy(hidden[2], dec_hist[(slot+1)%DT],    (size_t)DL*DHID*sizeof(float));
+                dec_run(&dec, (const float *)hidden, dec_state, 0, pr);
+                int act = (pr[0]>=pr[1] && pr[0]>=pr[2]) ? 0 : ((pr[1]>=pr[2]) ? 1 : 2);
+                const char *an[3] = {"answer","listen","ignore"};
+                printf("E7_DEC step=%2d t=%.1fms probs=%.4f,%.4f,%.4f action=%s\n",
+                       step, now_ms()-t0, pr[0],pr[1],pr[2], an[act]); fflush(stdout);
+                skip_lm = (act == 1) || force_listen;
+            }
         }
+        int best=-1;
+        if(skip_lm){
+            best = (100 + step + 1) % VOCAB;
+        } else {
         rmsnorm(x,w_final,h,HID);
-        int best=0; float bv=-1e30f;
+        best=0; float bv=-1e30f;
         for(int k=0;k<LMS;k++){
             rk_run(&lm[k],h);
             signed char *o=(signed char*)lm[k].omem[0]->virt_addr;
@@ -445,6 +477,7 @@ int main(int argc,char **argv){
                 float val=(float)(o[v]-zp)*sc;
                 if(val>bv){bv=val;best=k*VCHUNK+v;}
             }
+        }
         }
         if(e6_on){
             for(int s=0;s<6;s++){
