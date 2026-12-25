@@ -113,6 +113,28 @@ h1 span{color:var(--acc)}
 .lv h4{margin:6px 0;font-size:15px}
 .lv p{margin:0;color:var(--mut);font-size:12px}
 .lv .gain{margin-top:10px;font-size:12px;color:var(--acc2);font-weight:700}
+.pathrow{display:grid;grid-template-columns:290px 1fr 125px;align-items:center;gap:12px;margin:10px 0;padding:9px 12px;border-radius:10px;background:#0e1730;border:1px solid var(--line);cursor:pointer;transition:.15s}
+.pathrow:hover{border-color:var(--acc)}
+.pathrow.sel{border-color:var(--acc2);box-shadow:0 0 0 1px #245f4c}
+.pathrow .lbl b{font-size:13px}
+.pathrow .lbl small{display:block;color:var(--mut);font-size:11px}
+.pathrow .bar{height:24px;background:#0a1124;border:1px solid var(--line);border-radius:6px;position:relative;overflow:hidden}
+.pathrow .bar .fill{height:100%;border-radius:5px;background:linear-gradient(90deg,#1d7a5d,#38d39f);transition:width .35s}
+.pathrow .bar .base{position:absolute;top:0;bottom:0;width:2px;background:var(--bad);box-shadow:0 0 6px var(--bad)}
+.pathrow .num{text-align:right;font-weight:700;font-size:13px}
+.pathdet{display:none;background:#0a1124;border:1px solid var(--line);border-radius:10px;padding:12px 15px;margin:0 0 12px;font-size:12px;color:var(--mut)}
+.pathdet.open{display:block}
+.pathdet b{color:var(--txt)}
+.checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;margin:14px 0}
+.chk{background:#0e1730;border:1px solid var(--line);border-radius:10px;padding:11px 12px;cursor:pointer;display:flex;gap:10px;align-items:flex-start}
+.chk:hover{border-color:var(--acc)}
+.chk input{margin-top:3px;accent-color:#38d39f;width:16px;height:16px}
+.chk .ct{font-weight:700;font-size:13px}
+.chk .cd{font-size:11px;color:var(--mut);margin-top:2px}
+.est{background:#0a1124;border:1px solid #245f4c;border-radius:12px;padding:16px 18px;margin-top:12px}
+.est .big{font-size:32px;font-weight:800;color:var(--acc2)}
+.est .es{font-size:12px;color:var(--mut)}
+@media(max-width:760px){.pathrow{grid-template-columns:1fr 1fr}}
 </style>
 </head>
 <body>
@@ -252,6 +274,28 @@ h1 span{color:var(--acc)}
   </div>
   <div class="note"><b>一句话总结：</b>NPU 已承担全部大矩阵乘法且达到同 M 单算子峰值的 95%；「10.7% 标称利用率」来自 M=64 小批量、CPU/NPU 严格串行、以及有状态递推与逐元素算子在当前静态图工具链下留 CPU 的现实选择。</div>
 </div>
+
+<div class="card">
+  <h2>几种可能的速度提升路径（端到端 24 层 + LM Head，M=64 三核）</h2>
+  <div class="desc">点击任意一行展开「依据 / 前提 / 风险」。虚线为 RKLLM 基线 89.5 tok/s；绿色为实测，紫色为外推，需区分证据等级。</div>
+  <div id="paths"></div>
+  <div class="note"><b>提示：</b>P1 是低风险确定性收益；P2/P3 都依赖同步 `rknn_run` 改异步或重导子图，且 RKNPU 0.9.8 在并发/多核下存在静默数值损坏，需要先用 <code>E4B_CORE0=1</code> + 双跑校验规避后再兑现。</div>
+</div>
+
+<div class="card">
+  <h2>交互式收益估算：勾选你想做的优化</h2>
+  <div class="desc">基于当前实测 694.2 ms / 64 token 的透明加法模型，勾选后实时估算吞吐与瓶颈归属。所有外推项均已标注。</div>
+  <div class="checks">
+    <label class="chk"><input type="checkbox" id="optA"><div><div class="ct">A · LM Head 直接 INT8 打分</div><div class="cd">省去 15.9M 元素反量化 + 63.6 MB 拼装，−104.8 ms（实测推算）</div></div></label>
+    <label class="chk"><input type="checkbox" id="optB"><div><div class="ct">B · 双流交错 batch=2</div><div class="cd">NPU 泳道填满，总耗时 ÷1.47（理论上限，需异步提交）</div></div></label>
+    <label class="chk"><input type="checkbox" id="optC"><div><div class="ct">C · M=256 + GDN 状态递推 ≤10 ms/层 + 分块 SDPA</div><div class="cd">24 层 498.3 → ~280 ms（外推，含持续负载开销）</div></div></label>
+  </div>
+  <div class="est">
+    <div class="es">预估端到端吞吐</div>
+    <div class="big" id="estTps">92.2 tok/s</div>
+    <div class="es" id="estDetail"></div>
+  </div>
+</div>
 </div>
 
 </div>
@@ -365,6 +409,64 @@ mat("act256", 8, 4, true); mat("w256", 8, 3, false);
 // show 4x more activation rows for M=256 via label density
 document.getElementById("act64").style.opacity = ".55";
 document.getElementById("act256").style.boxShadow = "0 0 14px rgba(56,211,159,.55)";
+
+// ---------- Speedup paths ----------
+var PATHS = [
+  {id:"P0", name:"P0 · 当前基线（实测）", sub:"24L 498.3 ms + LMHead 195.9 ms", tps:92.2, cls:"g",
+   det:"<b>依据：</b>板端三核 M=64 实测 694.2 ms / 64 token。<b>状态：</b>已交付 GitHub 4eeca67。单核 E4B_CORE0=1 为 78.2 tok/s（稳定配置）。"},
+  {id:"P1", name:"P1 · LM Head 直接 INT8 打分", sub:"省反量化与 63.6 MB 拼装", tps:108.6, cls:"g",
+   det:"<b>依据：</b>独立探针 32 分片仅 91.1 ms，集成版 195.9 ms，差值 104.8 ms 全是 INT8→float32 反量化与 logits 拼装；对 M=1 decode 此项开销可忽略。<b>前提：</b>直接在 INT8 域求 argmax。<b>风险：</b>极低，精度不变（logits_cos 0.9995）。"},
+  {id:"P2", name:"P2 · 双流交错 batch=2", sub:"NPU 泳道 68% → 100%", tps:135.5, cls:"p",
+   det:"<b>依据：</b>每序列 T_N=14.11 ms、T_C=6.65 ms，理想交错耗时从 2×(14.11+6.65) 降到 2×14.11 = 1.47×；CPU 占用 47.1%、空闲 52.9%。<b>前提：</b>同步 rknn_run 改异步双线程/双缓冲，且 LM Head 也要并行化。<b>风险：</b>并发提交可能放大 RKNPU 0.9.8 静默数值损坏；1.47× 是理论上限。"},
+  {id:"P3", name:"P3 · M=256 + CPU 状态递推优化", sub:"GDN ≤10 ms/层 + 分块 SDPA", tps:134.5, cls:"p",
+   det:"<b>依据：</b>M=256 时 NPU 每 token 成本降 19%（E1 +43%，24 层持续负载打约 1.2× 折扣）；当前 M=256 CPU GDN 39.45 ms/层×18 + SDPA 26.87 ms/层×6 是主要抵消项，压到 ≤10 / 8 ms/层后 24 层约 280 ms。<b>前提：</b>重导 96 个 M=256 子图（已具备脚本）+ NEON 手写状态 GEMM + FlashAttention 分块。<b>风险：</b>中，需重新校准与精度回归。"},
+  {id:"P4", name:"P4 · 三者组合（理论上限）", sub:"A + B + C 全部兑现", tps:253.6, cls:"w",
+   det:"<b>依据：</b>(280 + 91.1) / 1.47 = 252.4 ms / 64 token。<b>前提：</b>异步 RKNPU 驱动稳定 + 状态递推/SDPA 优化到位 + 32 分片 LM Head INT8 打分。<b>状态：</b>纯理论外推，未经板端验证；受 RK3588 实际 0.964 TOPS 上限与驱动可靠性约束，不要当作承诺值。"}
+];
+var MAXV = 300;
+function renderPaths(){
+  var h = "";
+  PATHS.forEach(function(p,i){
+    var w = p.tps / MAXV * 100;
+    h += '<div class="pathrow '+p.cls+'" data-p="'+p.id+'">'
+       + '<div class="lbl"><b>'+p.name+'</b><small>'+p.sub+'</small></div>'
+       + '<div class="bar"><div class="fill '+p.cls+'" style="width:'+w+'%"></div><div class="base" style="left:'+(89.5/MAXV*100)+'%" title="RKLLM 89.5 tok/s"></div></div>'
+       + '<div class="num">'+p.tps.toFixed(1)+' tok/s</div></div>'
+       + '<div class="pathdet" id="det-'+p.id+'">'+p.det+'</div>';
+  });
+  document.getElementById("paths").innerHTML = h;
+  document.querySelectorAll(".pathrow").forEach(function(r){
+    r.onclick = function(){
+      var d = document.getElementById("det-"+r.getAttribute("data-p"));
+      d.classList.toggle("open");
+      r.classList.toggle("sel");
+    };
+  });
+}
+renderPaths();
+
+function updateEst(){
+  var A = document.getElementById("optA").checked;
+  var B = document.getElementById("optB").checked;
+  var C = document.getElementById("optC").checked;
+  var t24 = C ? 280.0 : 498.3;
+  var tlm = A ? 91.1 : 195.9;
+  var total = t24 + tlm;
+  if(B) total /= 1.47;
+  var tps = 64 / (total / 1000.0);
+  document.getElementById("estTps").textContent = tps.toFixed(1) + " tok/s";
+  var msg = "耗时 " + total.toFixed(1) + " ms / 64 token　|　";
+  if(B) msg += "NPU 满载 100%，CPU 空闲约 53%（双流理想交错）";
+  else if(C) msg += "NPU 占主导，CPU 状态递推已大幅压低";
+  else msg += "NPU 58.5% / 编解码 9.5% / CPU 内核 32%（严格串行）";
+  if(!A && !B && !C) msg += "　|　当前板端实测基线";
+  else msg += "　|　含外推项，非实测承诺";
+  document.getElementById("estDetail").textContent = msg;
+}
+["optA","optB","optC"].forEach(function(id){
+  document.getElementById(id).onchange = updateEst;
+});
+updateEst();
 </script>
 </body>
 </html>
