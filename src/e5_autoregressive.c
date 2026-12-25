@@ -35,6 +35,8 @@
 
 static double now_ms(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return ts.tv_sec*1000.0+ts.tv_nsec/1e6;}
 static int core0 = 1;
+static int g_diag = 0;
+#define DD(tag, ptr, n) do { if(g_diag) { char q[640]; snprintf(q,sizeof(q),"/data/local/tmp/rkllm-npu/%s.bin",tag); FILE *fp=fopen(q,"wb"); if(fp){fwrite(ptr,sizeof(float),n,fp);fclose(fp);} } } while(0)
 
 static float half2f(unsigned short h) {
     unsigned int s=(h&0x8000u)<<16, e=(h>>10)&0x1fu, m=h&0x3ffu, o;
@@ -132,14 +134,21 @@ static void gdn_step(const float *qkv,const float *z,const float *b,const float 
                      const float *wc,const float *Alog,const float *dtb,const float *nw,
                      float *conv_hist,float *S,float *core){
     float mqkv[QKV];
+    static float32x4_t W[QKV];
+    for(int c4=0;c4<QKV/4;c4++) for(int k=0;k<4;k++){
+        float v[4]={wc[(c4*4+0)*4+k], wc[(c4*4+1)*4+k],
+                    wc[(c4*4+2)*4+k], wc[(c4*4+3)*4+k]};
+        W[c4*4+k]=vld1q_f32(v);
+    }
     for(int c4=0;c4<QKV/4;c4++){
         int c=c4*4;
-        float32x4_t s=vmulq_f32(vld1q_f32(wc+c*4+3),vld1q_f32(qkv+c));
-        s=vfmaq_f32(s,vld1q_f32(wc+c*4+2),vld1q_f32(conv_hist+2*QKV+c));
-        s=vfmaq_f32(s,vld1q_f32(wc+c*4+1),vld1q_f32(conv_hist+QKV+c));
-        s=vfmaq_f32(s,vld1q_f32(wc+c*4+0),vld1q_f32(conv_hist+c));
+        float32x4_t s=vmulq_f32(W[c4*4+3],vld1q_f32(qkv+c));
+        s=vfmaq_f32(s,W[c4*4+2],vld1q_f32(conv_hist+2*QKV+c));
+        s=vfmaq_f32(s,W[c4*4+1],vld1q_f32(conv_hist+QKV+c));
+        s=vfmaq_f32(s,W[c4*4+0],vld1q_f32(conv_hist+c));
         vst1q_f32(mqkv+c,vsilu_fast(s));
     }
+    DD("e6d_mqkv",mqkv,QKV);
     memmove(conv_hist,conv_hist+QKV,2*QKV*sizeof(float));
     memcpy(conv_hist+2*QKV,qkv,QKV*sizeof(float));
     for(int h=0;h<H;h++){
@@ -147,6 +156,11 @@ static void gdn_step(const float *qkv,const float *z,const float *b,const float 
         float sq=0,sk=0;
         for(int d=0;d<D;d++){sq+=q0[d]*q0[d];sk+=k0[d]*k0[d];}
         float rq=(1.0f/sqrtf(D))/sqrtf(sq+EPS), rk=1.0f/sqrtf(sk+EPS);
+        if(g_diag && h==0){
+            float qk=0,vn2=0; for(int d=0;d<D;d++){ qk+=(q0[d]*rq)*(k0[d]*rk); vn2+=v0[d]*v0[d]; }
+            printf("DIAG h0 sq=%.5f sk=%.5f rq=%.5f rk=%.5f qk=%.5f vnorm=%.5f\n",
+                   sq,sk,rq,rk,qk,sqrtf(vn2)); fflush(stdout);
+        }
         float q[D],k[D];
         float32x4_t vrq=vdupq_n_f32(rq), vrk=vdupq_n_f32(rk);
         for(int d=0;d<D;d+=4){
@@ -178,12 +192,24 @@ static void gdn_step(const float *qkv,const float *z,const float *b,const float 
                 co[d]=vfmaq_f32(co[d],qa,nrow);
             }
         }
+        if(g_diag){
+            float cn=0; for(int d=0;d<D;d++) cn+=core[h*D+d]*core[h*D+d];
+            printf("DIAG h=%2d core_raw_norm=%.6f beta=%.5f ed=%.5f\n",h,sqrtf(cn),beta,ed);
+            fflush(stdout);
+        }
+        DD("e6d_core_h0",core,H*D);
         float var=0; for(int d=0;d<D;d++) var+=core[h*D+d]*core[h*D+d];
         float32x4_t r=vdupq_n_f32(1.0f/sqrtf(var/D+EPS));
         for(int d=0;d<D;d+=4){
             float32x4_t c=vld1q_f32(core+h*D+d), nwv=vld1q_f32(nw+d);
             vst1q_f32(core+h*D+d,vmulq_f32(nwv,vmulq_f32(vmulq_f32(c,r),
                       vsilu_fast(vld1q_f32(z+h*D+d)))));
+        }
+        if(g_diag && h==0){
+            float cn=0,zmax=0,zmin=0;
+            for(int d=0;d<D;d++){ cn+=core[d]*core[d]; if(z[d]>zmax)zmax=z[d]; if(z[d]<zmin)zmin=z[d]; }
+            printf("DIAG h0 normed_norm=%.6f core0=%.6f,%.6f,%.6f zmax=%.4f zmin=%.4f\n",
+                   sqrtf(cn),core[0],core[1],core[2],zmax,zmin); fflush(stdout);
         }
     }
 }
@@ -297,6 +323,12 @@ int main(int argc,char **argv){
     float *x=(float*)malloc(HID*sizeof(float)), *h=(float*)malloc(HID*sizeof(float));
     float *x1=(float*)malloc(HID*sizeof(float)), *h2=(float*)malloc(HID*sizeof(float));
     float *act=(float*)malloc(FFN*sizeof(float)), *ao=(float*)malloc(HID*sizeof(float));
+    // E6: intermediate hidden-state capture (decision [8,10,12] + talker [0,16,23])
+    const int e6_layers[6] = {0, 8, 10, 12, 16, 23};
+    int e6_on = (getenv("E6_DUMP") != NULL);
+    const char *e6_path = getenv("E6_DUMP_FILE");
+    FILE *ef = e6_path ? fopen(e6_path, "wb") : NULL;
+    float (*e6_feat)[6][HID] = e6_on ? (float (*)[6][HID])calloc(ntok, sizeof(*e6_feat)) : NULL;
     int pos=0;
     printf("E5.3 AUTOREGRESSIVE START ntok=%d core0=%d start=%d\n",ntok,core0,cur_tok);fflush(stdout);
     for(int step=0;step<ntok;step++){
@@ -306,8 +338,10 @@ int main(int argc,char **argv){
         float cs[ROT],sn[ROT];
         for(int d=0;d<ROT;d++){float v=(float)pos*inv_freq[d%(ROT/2)];cs[d]=cosf(v);sn[d]=sinf(v);}
         for(int i=0;i<NL;i++){
+            g_diag = (step==0 && i==0 && getenv("E6_DIAG") != NULL);
+            DD("e6d_x0",x,HID);
             if(step==0 && getenv("AR_TRACE")){printf("L%02d qkv\n",i);fflush(stdout);}
-            rmsnorm(x,L[i].w_in,h,HID); rk_run(&L[i].qkv,h);
+            rmsnorm(x,L[i].w_in,h,HID); DD("e6d_h0",h,HID); rk_run(&L[i].qkv,h);
             if(L[i].full){
                 float qp[QDIM],kp[KVDIM],vp[KVDIM];
                 rk_out_f32(&L[i].qkv,0,qp,QDIM);
@@ -321,13 +355,17 @@ int main(int argc,char **argv){
                 rk_out_f32(&L[i].qkv,1,b16,16);
                 rk_out_f32(&L[i].qkv,2,qkv_f,QKV);
                 rk_out_f32(&L[i].qkv,3,z,HID);
+                DD("e6d_a16",a16,16); DD("e6d_b16",b16,16);
+                DD("e6d_qkv",qkv_f,QKV); DD("e6d_z",z,HID);
                 gdn_step(qkv_f,z,b16,a16,L[i].w_conv,L[i].w_Alog,L[i].w_dtb,
                          L[i].w_gdn_norm,conv_hist[i],gdn_state[i],ao);
             }
             if(step==0 && getenv("AR_TRACE")){printf("L%02d o\n",i);fflush(stdout);}
             rk_run(&L[i].o,ao);
             float o_f[HID]; rk_out_f32(&L[i].o,0,o_f,HID);
+            DD("e6d_ao",ao,HID); DD("e6d_of",o_f,HID);
             for(int d=0;d<HID;d++) x1[d]=x[d]+o_f[d];
+            DD("e6d_x1",x1,HID);
             if(step==0 && getenv("AR_TRACE")){printf("L%02d mu\n",i);fflush(stdout);}
             rmsnorm(x1,L[i].w_post,h2,HID); rk_run(&L[i].mu,h2);
             float g[FFN],u[FFN];
@@ -338,6 +376,12 @@ int main(int argc,char **argv){
             rk_run(&L[i].md,act);
             float d_f[HID]; rk_out_f32(&L[i].md,0,d_f,HID);
             for(int d=0;d<HID;d++) x[d]=x1[d]+d_f[d];
+            if(e6_on){
+                for(int s=0;s<6;s++) if(i==e6_layers[s]){
+                    memcpy(e6_feat[step][s], x, HID*sizeof(float));
+                    break;
+                }
+            }
         }
         rmsnorm(x,w_final,h,HID);
         int best=0; float bv=-1e30f;
@@ -350,9 +394,19 @@ int main(int argc,char **argv){
                 if(val>bv){bv=val;best=k*VCHUNK+v;}
             }
         }
+        if(e6_on){
+            for(int s=0;s<6;s++){
+                double sum=0,n2=0;
+                for(int d=0;d<HID;d++){ float v=e6_feat[step][s][d]; sum+=v; n2+=(double)v*v; }
+                printf("E6_FEAT step=%d layer=%2d sum=%.4f norm=%.4f\n",step,e6_layers[s],sum,sqrt(n2));
+                if(ef) fwrite(e6_feat[step][s],sizeof(float),HID,ef);
+            }
+            fflush(stdout);
+        }
         printf("STEP %2d pos=%2d in=%d -> next=%d  %.1f ms\n",step,pos,cur_tok,best,now_ms()-t0);
         fflush(stdout);
         cur_tok=best; pos++;
     }
+    if(ef) fclose(ef);
     return 0;
 }
