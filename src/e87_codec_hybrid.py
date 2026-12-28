@@ -13,17 +13,20 @@ ONNX = OUT + "/edgein_codec_clean.onnx"
 CAL = ROOT + "/e83_calib/dataset.txt"
 LEVEL = int(os.environ.get("E87_LEVEL", "1"))
 THRESH = float(os.environ.get("E87_THRESH", "0.995"))
-dst = f"{OUT}/edgein_codec_hybrid_L{LEVEL}.rknn"
+DTYPE = os.environ.get("E87_DTYPE", "w8a8")
+dst = (f"{OUT}/edgein_codec_hybrid_L{LEVEL}.rknn" if DTYPE == "w8a8" and LEVEL > 0
+       else f"{OUT}/edgein_codec_{DTYPE}.rknn")
 
 codes64 = np.fromfile(f"{OUT}/e81_codes.bin", np.int64).reshape(1, -1, 16)
 codes = codes64[:, :8].astype(np.int32)
 ref = np.fromfile(f"{OUT}/e83_ref_pcm.bin", np.float32)
 
 r = RKNN(verbose=False)
-ret = r.config(target_platform="rk3588", quantized_dtype="w8a8",
-               quantized_algorithm="normal", quantized_hybrid_level=LEVEL,
+ret = r.config(target_platform="rk3588", quantized_dtype=DTYPE,
+               quantized_algorithm="normal",
+               quantized_hybrid_level=(LEVEL if DTYPE == "w8a8" else 0),
                auto_hybrid_cos_thresh=THRESH)
-print("E87 CONFIG", ret, "level", LEVEL, "thresh", THRESH, flush=True)
+print("E87 CONFIG", ret, "dtype", DTYPE, "level", LEVEL, "thresh", THRESH, flush=True)
 assert r.load_onnx(ONNX) == 0, "load_onnx failed"
 t0 = time.perf_counter()
 assert r.build(do_quantization=True, dataset=CAL) == 0, "build failed"
