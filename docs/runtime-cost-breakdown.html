@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DAYU210 · EdgeIn-Omni-2B 正常使用阶段开销</title>
+<style>
+:root{
+  --bg:#0b1020; --panel:#131b33; --panel2:#1a2543; --line:#2b3a63;
+  --txt:#e8eefc; --mut:#9fb0d4; --acc:#4ea8ff; --acc2:#38d39f;
+  --warn:#ffb84d; --bad:#ff6b7a; --purple:#b48cff; --cyan:#4fd8e8;
+}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1200px 600px at 20% -10%,#1b2c56 0%,var(--bg) 60%);color:var(--txt);
+  font:14px/1.65 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:1280px;margin:0 auto;padding:30px 24px 80px}
+h1{font-size:28px;margin:0 0 6px;letter-spacing:.5px}
+h1 span{color:var(--acc)}
+.sub{color:var(--mut);margin-bottom:22px}
+.badge{display:inline-block;padding:2px 9px;border-radius:20px;font-size:12px;font-weight:600;border:1px solid var(--line);background:var(--panel2);margin-right:6px}
+.badge.ok{color:var(--acc2);border-color:#245f4c}
+.badge.warn{color:var(--warn);border-color:#6b4d1f}
+.badge.bad{color:var(--bad);border-color:#6b2b35}
+.badge.info{color:var(--acc);border-color:#244d78}
+
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px;margin-bottom:24px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:14px 16px;position:relative;overflow:hidden}
+.kpi::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--acc)}
+.kpi.g::before{background:var(--acc2)} .kpi.w::before{background:var(--warn)} .kpi.p::before{background:var(--purple)} .kpi.b::before{background:var(--bad)}
+.kpi .lbl{color:var(--mut);font-size:12px}
+.kpi .val{font-size:24px;font-weight:700;margin:3px 0 1px}
+.kpi .note{font-size:11px;color:var(--mut)}
+
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+.tab{background:var(--panel);border:1px solid var(--line);color:var(--mut);padding:9px 17px;border-radius:10px;cursor:pointer;transition:.15s;font-weight:600}
+.tab:hover{color:var(--txt);border-color:var(--acc)}
+.tab.active{background:var(--acc);color:#07142b;border-color:var(--acc)}
+
+.card{background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:20px 22px;margin-bottom:16px}
+.card h2{margin:0 0 4px;font-size:18px}
+.card .desc{color:var(--mut);font-size:13px;margin-bottom:16px}
+.ctrl{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:16px;padding:10px 12px;background:var(--panel2);border:1px solid var(--line);border-radius:10px}
+.ctrl label{color:var(--mut);font-size:12px;font-weight:600}
+.ctrl button{background:var(--panel);border:1px solid var(--line);color:var(--mut);padding:5px 12px;border-radius:8px;cursor:pointer;font-size:12px;font-weight:600}
+.ctrl button.on{background:var(--acc);color:#07142b;border-color:var(--acc)}
+.ctrl input[type=range]{width:150px;accent-color:var(--acc)}
+.ctrl .rv{color:var(--txt);font-weight:700;min-width:52px;text-align:right;font-variant-numeric:tabular-nums}
+
+.timeline{position:relative;margin:6px 0 14px}
+.axis{display:flex;justify-content:space-between;color:var(--mut);font-size:11px;margin-bottom:5px;font-variant-numeric:tabular-nums}
+.bar{display:flex;width:100%;height:54px;border-radius:10px;overflow:hidden;border:1px solid var(--line);background:#0d1428}
+.seg{position:relative;height:100%;display:flex;align-items:center;justify-content:center;flex-direction:column;cursor:pointer;
+  transition:filter .15s;min-width:0;padding:0 3px;text-align:center;overflow:hidden}
+.seg:hover{filter:brightness(1.25)}
+.seg .sn{font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.seg .sv{font-size:10px;opacity:.88;font-variant-numeric:tabular-nums}
+.seg.npu{background:linear-gradient(180deg,#2e6fd0,#2255a8);color:#eaf4ff}
+.seg.cpu{background:linear-gradient(180deg,#1f8f6d,#167054);color:#e7fff7}
+.seg.pc{background:linear-gradient(180deg,#7d5ad0,#6244ad);color:#f2ecff}
+.seg.net{background:linear-gradient(180deg,#278d9e,#1d6e7d);color:#e6fbff}
+.seg.idle{background:#1b2542;color:var(--mut)}
+.seg.init{background:linear-gradient(180deg,#b57a26,#8e5d1a);color:#fff4e0}
+.seg.over{background:repeating-linear-gradient(45deg,#a32d3b,#a32d3b 8px,#7d202c 8px,#7d202c 16px);color:#ffe8eb}
+.tip{position:fixed;z-index:99;pointer-events:none;display:none;max-width:340px;background:#0a1126;border:1px solid var(--acc);
+  border-radius:10px;padding:10px 12px;font-size:12px;box-shadow:0 10px 30px #0009}
+.tip b{color:var(--acc)}
+.legend{display:flex;gap:14px;flex-wrap:wrap;color:var(--mut);font-size:12px;margin-top:10px}
+.legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+
+.note{background:var(--panel2);border-left:3px solid var(--warn);border-radius:8px;padding:10px 14px;color:var(--mut);font-size:12.5px;margin-top:12px}
+.note.good{border-left-color:var(--acc2)}
+.note.bad{border-left-color:var(--bad)}
+
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{padding:8px 10px;text-align:left;border-bottom:1px solid var(--line)}
+th{color:var(--mut);font-weight:600;font-size:12px;white-space:nowrap}
+td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+tr:hover td{background:#1a2543}
+.tag{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11px;font-weight:600}
+.tag.m{background:#173d5c;color:#8fd0ff} .tag.e{background:#4a3a1c;color:#ffd48a}
+.flow{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:10px 0 4px;color:var(--mut);font-size:12px}
+.flow span{background:var(--panel2);border:1px solid var(--line);padding:4px 10px;border-radius:8px;color:var(--txt)}
+.flow em{color:var(--acc);font-style:normal}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>DAYU210 · <span>正常使用阶段开销</span></h1>
+<div class="sub">EdgeIn-Omni-2B 自研 NPU/CPU 异构 Runtime · 常驻服务预热后的实测口径 · 数据截至 2026-12-28（E8.7）</div>
+
+<div class="kpis">
+  <div class="kpi"><div class="lbl">声学状态更新（1 s 周期）</div><div class="val">613 ms</div><div class="note">编码 343.5 + 前 8 层 270；占周期 61%</div></div>
+  <div class="kpi g"><div class="lbl">第 12 层早出决策</div><div class="val">~100 ms</div><div class="note">比完整 token 提前 134 ms（59%）</div></div>
+  <div class="kpi"><div class="lbl">完整 token（M=1）</div><div class="val">228 ms</div><div class="note">listen 跳过 LM Head 为 175 ms</div></div>
+  <div class="kpi g"><div class="lbl">Talker 稳态（8 帧）</div><div class="val">453.5 ms</div><div class="note">RTF 0.708，已实时</div></div>
+  <div class="kpi w"><div class="lbl">Codec auto-hybrid（8 帧）</div><div class="val">542.2 ms</div><div class="note">cos 0.98685；保真 FP16 621.4 ms</div></div>
+  <div class="kpi b"><div class="lbl">原生语音端到端</div><div class="val">RTF 1.556</div><div class="note">995.7 ms / 0.64 s 音频</div></div>
+</div>
+
+<div class="tabs">
+  <button class="tab active" data-t="listen">① 实时监听与声学决策</button>
+  <button class="tab" data-t="gen">② 回答生成与语义决策</button>
+  <button class="tab" data-t="voice">③ 原生语音输出</button>
+  <button class="tab" data-t="all">④ 全阶段总表</button>
+</div>
+
+<!-- ① 监听 -->
+<div class="card" id="p-listen">
+  <h2>① 实时监听：每周期从麦克风到语义决策</h2>
+  <div class="desc">PC 采集 16 kHz 音频 → 增量 Mel → TCP 9000 → 板端 NPU 声学编码 + Thinker 前 8 层 → StateHead / DecisionHead。常驻服务中周期触发，不占用文本生成。</div>
+  <div class="ctrl">
+    <label>状态更新周期</label>
+    <button class="lb on" data-v="1000">1000 ms</button>
+    <button class="lb" data-v="500">500 ms</button>
+    <span class="rv" id="l-sum"></span>
+  </div>
+  <div class="timeline"><div class="axis"><span>0 ms</span><span id="l-mid"></span><span id="l-end"></span></div><div class="bar" id="l-bar"></div></div>
+  <div class="legend">
+    <span><i style="background:#2e6fd0"></i>NPU</span><span><i style="background:#1f8f6d"></i>CPU</span>
+    <span><i style="background:#7d5ad0"></i>PC</span><span><i style="background:#278d9e"></i>网络</span>
+    <span><i style="background:#1b2542"></i>空闲</span><span><i style="background:#a32d3b"></i>超载</span>
+  </div>
+  <div class="flow"><span>PC 麦克风</span><em>→</em><span>Mel[128,400]</span><em>→</em><span>state_audio.rknn</span><em>→</em><span>48×2048 + 4 prefix</span><em>→</em><span>Thinker 前 8 层</span><em>→</em><span>StateHead</span><em>→</em><span>DecisionHead</span><em>→</em><span>answer / listen / ignore</span></div>
+  <div class="note" id="l-note"></div>
+</div>
+
+<!-- ② 生成 -->
+<div class="card" id="p-gen" style="display:none">
+  <h2>② 回答生成：Prefill 与逐 token 解码</h2>
+  <div class="desc">用户说完话后先做一次 M=256 持久状态 Prefill，随后逐 token 自回归。第 12 层残差后即可输出决策；继续听分支跳过 LM Head。</div>
+  <div class="ctrl">
+    <label>生成 token 数</label><input type="range" id="g-tok" min="1" max="100" value="20"><span class="rv" id="g-tokv">20</span>
+    <label style="margin-left:10px">分支</label>
+    <button class="gb on" data-v="normal">answer（完整）</button>
+    <button class="gb" data-v="listen">listen（跳过 LM Head）</button>
+  </div>
+  <div class="timeline"><div class="axis"><span>0 ms</span><span id="g-mid"></span><span id="g-end"></span></div><div class="bar" id="g-bar"></div></div>
+  <div class="legend">
+    <span><i style="background:#2e6fd0"></i>NPU + CPU 计算</span><span><i style="background:#1f8f6d"></i>早出决策点</span>
+    <span><i style="background:#7d5ad0"></i>32 分片 LM Head</span>
+  </div>
+  <div class="note" id="g-note"></div>
+</div>
+
+<!-- ③ 语音 -->
+<div class="card" id="p-voice" style="display:none">
+  <h2>③ 原生语音输出：E6 隐藏态 → Talker → Codec → PCM</h2>
+  <div class="desc">Thinker 前向时内联导出层 [0,16,23] 隐藏态；Talker 生成 RVQ codes，Codec 解码为 24 kHz PCM。常驻预热后冷启动只付一次。</div>
+  <div class="ctrl">
+    <label>Codec</label>
+    <button class="cb on" data-v="hybrid">auto-hybrid 542 ms</button>
+    <button class="cb" data-v="fp16">FP16 保真 621 ms</button>
+    <label style="margin-left:10px">首轮</label>
+    <button class="wb on" data-v="0">已预热</button>
+    <button class="wb" data-v="1">含冷启动 +764 ms</button>
+    <label style="margin-left:10px">音频时长</label>
+    <button class="fb on" data-v="8">0.64 s（8 帧）</button>
+    <button class="fb" data-v="24">1.92 s（24 帧）</button>
+  </div>
+  <div class="timeline"><div class="axis"><span>0 ms</span><span id="v-mid"></span><span id="v-end"></span></div><div class="bar" id="v-bar"></div></div>
+  <div class="legend">
+    <span><i style="background:#2e6fd0"></i>Talker NPU</span><span><i style="background:#1f8f6d"></i>CPU / 编解码</span>
+    <span><i style="background:#7d5ad0"></i>Codec NPU</span><span><i style="background:#b57a26"></i>RKNN 冷启动</span>
+  </div>
+  <div class="note" id="v-note"></div>
+</div>
+
+<!-- ④ 总表 -->
+<div class="card" id="p-all" style="display:none">
+  <h2>④ 全阶段开销一览</h2>
+  <div class="desc">「实测」来自板端 CLOCK_MONOTONIC 或 8/16 帧墙钟差分；「估算」为 PC 侧或极小 CPU 算子的量级估计。稳态均指常驻预热后。</div>
+  <div class="ctrl">
+    <label>筛选</label>
+    <button class="ab on" data-v="all">全部</button>
+    <button class="ab" data-v="listen">监听</button>
+    <button class="ab" data-v="gen">生成</button>
+    <button class="ab" data-v="voice">语音</button>
+  </div>
+  <table><thead><tr><th>阶段</th><th>类别</th><th class="num">开销</th><th>口径</th><th>说明 / 来源</th></tr></thead><tbody id="tbl"></tbody></table>
+</div>
+
+<div class="card">
+  <h2>口径说明</h2>
+  <div class="desc" style="margin-bottom:0">
+  ① 所有板端数字均为 DAYU210 / RK3588S、RKNPU 0.9.8、用户态 2.3.2、单核 <code>CORE_0</code> + 4 线程 A76 的实测；② Talker 稳态由无 profiling 的 8/16 帧总耗时差分得到，避免 <code>E84_PROF</code> 数千次短区间计时偏差与 RKNN 异步提交造成的分项叠加高估；③ 首轮冷启动（约 764 ms Talker + 约 1131 ms FP16 融合版）为 60 个 RKNN 上下文懒加载，常驻服务预热一次后摊销；④ 当前实际交互语音仍由 PC SAPI TTS 承担，原生语音链路已完成数值与板端闭环但端到端 RTF 1.556 &gt; 1。
+  </div>
+</div>
+</div>
+<div class="tip" id="tip"></div>
+
+<script>
+const tip=document.getElementById('tip');
+function showTip(e,html){tip.innerHTML=html;tip.style.display='block';moveTip(e);}
+function moveTip(e){tip.style.left=Math.min(innerWidth-360,e.clientX+14)+'px';tip.style.top=Math.min(innerHeight-140,e.clientY+14)+'px';}
+function hideTip(){tip.style.display='none';}
+function seg(cls,name,ms,detail,minPct){
+  const d=document.createElement('div');d.className='seg '+cls;
+  d.dataset.name=name;d.dataset.ms=ms;d.dataset.detail=detail;d.dataset.min=minPct||0;
+  d.innerHTML='<div class="sn">'+name+'</div><div class="sv">'+ms+' ms</div>';
+  d.onmousemove=e=>showTip(e,'<b>'+name+'</b> · '+ms+' ms<br>'+detail);
+  d.onmouseleave=hideTip;
+  return d;
+}
+function draw(bar,items,total){
+  bar.innerHTML='';
+  const minTotal=items.reduce((s,x)=>s+(x.min||0),0);
+  const span=Math.max(total,minTotal);
+  items.forEach(x=>{
+    const width=Math.max(0,(x.ms/span)*100);
+    const d=seg(x.cls,x.name,x.ms,x.detail,x.min||0);
+    d.style.width=width+'%';
+    bar.appendChild(d);
+  });
+  return span;
+}
+function fmt(ms){return ms>=1000?(ms/1000).toFixed(2)+' s':Math.round(ms)+' ms';}
+
+// ---- ① 监听 ----
+const L_ITEMS=[
+  {cls:'pc',name:'PC Mel',ms:2,group:'listen',detail:'PC 侧 16 kHz 环形缓冲 + Whisper 兼容增量 Mel（160 ms 帧、3.84 s 窗口）；与板端并行，估算 ~2 ms/帧，Whisper 参考 cos 0.9999707。'},
+  {cls:'net',name:'TCP',ms:1,group:'listen',detail:'mel[128,400] 经 TCP 9000 送到板端常驻服务；64 KB 级，局域网 <1 ms。'},
+  {cls:'npu',name:'声学编码',ms:343.5,group:'listen',detail:'state_audio.rknn（FP16，744 MB）输出 48×2048 align vectors；板端实测中位 343.47 ms，与 ONNX cos 0.999830。W8A8 仅 119 ms 但工作点翻转，默认不用。'},
+  {cls:'npu',name:'Thinker 前 8 层',ms:270,group:'listen',detail:'官方 StateHead 输入链路：4 个 state_prefix_ids embedding + 48 audio slots 经 Thinker 前 8 层 W8A8 + final norm，输出 output[:,-48:]；实测 ~270 ms。'},
+  {cls:'cpu',name:'StateHead',ms:1,group:'listen',detail:'C 实现 37 个裸权重（11 MB），与 PyTorch 逐位一致；估算 <2 ms。输出 10 维声学状态（6 类主概率 + bc/en 等）。'},
+  {cls:'cpu',name:'DecisionHead',ms:1,group:'listen',detail:'3 时间点 × [8,10,12] 层隐藏态 → 6×4096→24→48→6 纯 CPU 矩阵；logits maxdiff 4.2e-7；估算 <2 ms。输出 answer / listen / ignore。'}
+];
+let lPeriod=1000;
+function renderListen(){
+  const used=L_ITEMS.reduce((s,x)=>s+x.ms,0);
+  const idle=Math.max(0,lPeriod-used), over=Math.max(0,used-lPeriod);
+  const items=L_ITEMS.slice();
+  if(idle>0) items.push({cls:'idle',name:'空闲',ms:idle,detail:'等待下一状态更新周期；可用于文本生成与语音输出，但会与 NPU 争用。'});
+  if(over>0) items.push({cls:'over',name:'超载',ms:over,detail:'本周期板端预算 613 ms 超过目标周期，NPU 排队累积，不可持续。'});
+  const span=draw(document.getElementById('l-bar'),items,Math.max(lPeriod,used));
+  document.getElementById('l-mid').textContent=fmt(span/2);
+  document.getElementById('l-end').textContent=fmt(span);
+  document.getElementById('l-sum').textContent=fmt(used)+' / '+lPeriod+' ms · '+Math.round(used/lPeriod*100)+'%';
+  document.getElementById('l-note').className='note '+(over>0?'bad':'good');
+  document.getElementById('l-note').innerHTML=over>0
+    ? '<b>500 ms 周期不可持续</b>：声学链路固定开销 613 ms（343.5 + 270）已超出周期 113 ms。需把声学编码压到 ≤150 ms 并配合优先级调度。'
+    : '<b>1000 ms 周期可持续</b>：板端实际计算 613 ms，占周期 61%，剩余约 387 ms 可给文本生成 / 语音输出；注意 NPU 为单核 <code>CORE_0</code>，两类任务不能真正并行。';
+}
+document.querySelectorAll('.lb').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.lb').forEach(x=>x.classList.remove('on'));b.classList.add('on');
+  lPeriod=+b.dataset.v;renderListen();
+});
+renderListen();
+
+// ---- ② 生成 ----
+let gTok=20,gBranch='normal';
+const PRE=2250, EARLY=100, FULL=228, LISTEN=175, LM=91;
+function renderGen(){
+  const items=[
+    {cls:'pc',name:'Prefill (M=256)',ms:PRE,detail:'一次性持久状态 Prefill：113.9 tok/s = 8.78 ms/token，256 token ≈ 2.25 s；含 96 个 W8A8 NPU 子图与 CPU GDN/SDPA。'},
+  ];
+  for(let i=0;i<gTok;i++){
+    items.push({cls:'cpu',name:(i===0?'早出决策':'前13层'),ms:EARLY,
+      detail:'前 13 层（0..12）完成后调用 C DecisionHead，92.7～105.5 ms 输出决策，比完整 token 提前约 134 ms（59%）。'});
+    if(gBranch==='normal'){
+      items.push({cls:'npu',name:'后11层+LM',ms:FULL-EARLY,
+        detail:'后 11 层（13..23）+ 32 分片 LM Head 共约 128 ms；其中 tied embed_tokens LM Head 约 91 ms，单 token 合计 228～248 ms（~4.4 tok/s）。'});
+    }else{
+      items.push({cls:'npu',name:'后11层',ms:LISTEN-EARLY,
+        detail:'listen 分支跳过 32 分片 LM Head，以合法伪 token 推进；单步 173～177 ms，省约 53 ms（23%）；13..23 层仍同步补算以保持状态完整。'});
+    }
+  }
+  const total=PRE+(gBranch==='normal'?FULL:LISTEN)*gTok;
+  const span=draw(document.getElementById('g-bar'),items,total);
+  document.getElementById('g-mid').textContent=fmt(span/2);
+  document.getElementById('g-end').textContent=fmt(span);
+  const steady=gBranch==='normal'?FULL:LISTEN;
+  document.getElementById('g-note').className='note '+(gBranch==='listen'?'good':'');
+  document.getElementById('g-note').innerHTML='<b>'+gTok+' token</b>：Prefill 2.25 s + 逐 token '+steady+' ms × '+gTok+' = <b>'+fmt(total)+'</b>（稳态 '+(1000/steady).toFixed(1)+' tok/s）。'
+    +(gBranch==='listen'?' 继续听分支省约 53 ms/步，但仍需承担 100 ms 的早出决策点。':' 若第 12 层决策为 <code>answer</code>，文本 token 流式送到 PC SAPI TTS 朗读，板端无额外开销。');
+}
+document.getElementById('g-tok').oninput=e=>{gTok=+e.target.value;document.getElementById('g-tokv').textContent=gTok;renderGen();};
+document.querySelectorAll('.gb').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.gb').forEach(x=>x.classList.remove('on'));b.classList.add('on');
+  gBranch=b.dataset.v;renderGen();
+});
+renderGen();
+
+// ---- ③ 语音 ----
+let vCodec='hybrid',vCold=0,vFrames=8;
+function renderVoice(){
+  const perFrameTalker=453.5/8, perFrameCodec=(vCodec==='hybrid'?542.2:621.4)/8;
+  const talker=perFrameTalker*vFrames, codec=perFrameCodec*vFrames;
+  const cold=vCold?764:0;
+  const total=talker+codec+cold;
+  const items=[
+    {cls:'init',name:'RKNN 冷启动',ms:cold,detail:'60 个 Talker RKNN 上下文首次 rknn_init 懒加载，8 帧实测差分反推约 764 ms；常驻预热一次后不再支付。'},
+    {cls:'npu',name:'Talker',ms:talker,detail:'mix3（主干 12 层 qkv/o/gate_up W8A8，down 与残差预测器 FP16）+ 融合子图 + norm 预加载；8/16 帧墙钟差分 56.69 ms/帧，首帧 10 prefix token 已含在内。'},
+    {cls:'pc',name:'Codec',ms:codec,detail:vCodec==='hybrid'
+      ?'auto-hybrid W8A8/FP16，200.1 MB，8 帧 542.21 ms，模拟器波形 cos 0.98685（轻微量化噪声风险）。'
+      :'全 FP16，235.3 MB，8 帧 621.43 ms，板端 cos 0.999945（高保真默认）。'}
+  ].filter(x=>x.ms>0);
+  const span=draw(document.getElementById('v-bar'),items,total);
+  document.getElementById('v-mid').textContent=fmt(span/2);
+  document.getElementById('v-end').textContent=fmt(span);
+  const audio=vFrames*0.08, rtf=total/1000/audio;
+  document.getElementById('v-note').className='note '+(rtf<1?'good':'bad');
+  document.getElementById('v-note').innerHTML='<b>'+vFrames+' 帧 / '+audio.toFixed(2)+' s 音频</b>：Talker '+fmt(talker)+'（RTF '+(talker/1000/audio).toFixed(3)+'）+ Codec '+fmt(codec)+' + 冷启动 '+fmt(cold)+' = <b>'+fmt(total)+'</b>，总 <b>RTF '+rtf.toFixed(3)+'</b>。'
+    +(vFrames>8?' <i>注：帧数 >8 按单帧线性外推，未做逐帧实测。</i>':'')
+    +(rtf<1?'':'<br>Talker 已实时，瓶颈全在 Codec：要端到端 RTF<1，Codec 在本时长内需压到 '+fmt(Math.max(0,audio*1000-talker))+' 以内（即 '+(Math.max(0,audio*1000-talker)/vFrames).toFixed(1)+' ms/帧，当前 '+perFrameCodec.toFixed(1)+' ms/帧）。');
+}
+document.querySelectorAll('.cb').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.cb').forEach(x=>x.classList.remove('on'));b.classList.add('on');
+  vCodec=b.dataset.v;renderVoice();
+});
+document.querySelectorAll('.wb').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.wb').forEach(x=>x.classList.remove('on'));b.classList.add('on');
+  vCold=+b.dataset.v;renderVoice();
+});
+document.querySelectorAll('.fb').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.fb').forEach(x=>x.classList.remove('on'));b.classList.add('on');
+  vFrames=+b.dataset.v;renderVoice();
+});
+renderVoice();
+
+// ---- ④ 总表 ----
+const ROWS=[
+ ['PC 麦克风 + 增量 Mel','监听','~2 ms','估算','16 kHz / 160 ms 帧 / 3.84 s 窗口；与板端并行，Whisper 参考 cos 0.9999707'],
+ ['TCP 9000 传输 mel[128,400]','监听','<1 ms','估算','64 KB 级局域网传输，e76_pc_duplex.py → e76_duplex_server.c'],
+ ['state_audio.rknn 声学编码','监听','343.5 ms','实测','FP16，输出 48×2048，cos 0.999830；W8A8 119 ms 但工作点翻转，默认不用（e7-6）'],
+ ['Thinker 前 8 层 + final norm','监听','~270 ms','实测','官方 StateHead 输入链路：4 prefix + 48 audio slots（e7-6-official-live）'],
+ ['C StateHead','监听','~1 ms','估算','37 权重 / 11 MB，与 PyTorch 逐位一致，输出 10 维声学状态'],
+ ['C DecisionHead','监听','~1 ms','估算','3 时间点 × [8,10,12] 层隐藏态，logits maxdiff 4.2e-7（e7-3）'],
+ ['声学状态更新合计','监听','613 ms','实测','1000 ms 周期占 61%，可持续；500 ms 周期超载 113 ms'],
+ ['Prefill（M=256，持久状态）','生成','2.25 s','实测','113.9 tok/s = 8.78 ms/token，一次性（e7-2）'],
+ ['第 12 层早出决策点','生成','92.7～105.5 ms','实测','前 13 层 + C DecisionHead，比完整 token 提前 134 ms（e7-4）'],
+ ['完整单 token（M=1）','生成','228～248 ms','实测','约 4.4 tok/s；含 32 分片 LM Head 约 91 ms（e5.1 / e7-4）'],
+ ['listen 跳过 LM Head 单步','生成','173～177 ms','实测','省约 53 ms（23%），13..23 层仍同步补算（e7-4）'],
+ ['E6 隐藏态流（层 0/16/23）','语音','~0 ms','实测','内联于 Thinker 前向，每 token 48 KB 推送，无额外计算（e6）'],
+ ['Talker 冷启动（首轮一次）','语音','~764 ms','实测','60 个 RKNN 上下文懒加载；8/16 帧差分反推，常驻预热摊销'],
+ ['Talker mix3 稳态（8 帧）','语音','453.5 ms','实测','56.69 ms/帧，RTF 0.708；hidden cos 0.9955，rp_last 0.9981（e8-6）'],
+ ['Codec auto-hybrid（8 帧）','语音','542.2 ms','实测','200.1 MB，cos 0.98685；保真 FP16 621.4 ms / cos 0.999945（e8-3/8-7）'],
+ ['原生语音端到端（8 帧 / 0.64 s）','语音','995.7 ms','实测','RTF 1.556；保真 Codec 为 1074.9 ms / RTF 1.680（e8-6/8-7）'],
+ ['PC SAPI TTS 朗读','生成','PC 侧','—','当前实际交互语音由 PC TTS 承担，板端仅流式输出文本 token']
+];
+let ab='all';
+function renderTbl(){
+  const tb=document.getElementById('tbl');tb.innerHTML='';
+  ROWS.filter(r=>ab==='all'||r[1]===ab).forEach(r=>{
+    const tr=document.createElement('tr');
+    tr.innerHTML='<td>'+r[0]+'</td><td>'+r[1]+'</td><td class="num">'+r[2]+'</td><td><span class="tag '+(r[3]==='实测'?'m':'e')+'">'+r[3]+'</span></td><td>'+r[4]+'</td>';
+    tb.appendChild(tr);
+  });
+}
+document.querySelectorAll('.ab').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.ab').forEach(x=>x.classList.remove('on'));b.classList.add('on');
+  ab=b.dataset.v;renderTbl();
+});
+renderTbl();
+
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));b.classList.add('on');
+  ['listen','gen','voice','all'].forEach(k=>document.getElementById('p-'+k).style.display=(k===b.dataset.t?'':'none'));
+});
+</script>
+</body>
+</html>

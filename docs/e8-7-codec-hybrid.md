@@ -24,8 +24,8 @@ RKNN `quantized_hybrid_level=1/2` + `auto_hybrid_cos_thresh=0.995` 自动把敏�
 ## 端到端现状
 
 ```text
-Talker mix3 稳态 807 ms + Codec auto-hybrid 542 ms = 1349 ms / 0.64 s 音频
-  → RTF 2.108（相对 E8.5 的 4.025 降 48%）
+Talker mix3 稳态 453.5 ms + Codec auto-hybrid 542.2 ms = 995.7 ms / 0.64 s 音频
+  → RTF 1.556（保真 Codec FP16 为 1.680；相对 E8.5 的 4.025 降 61%）
 ```
 
-auto-hybrid 的收益（12.7%）明显低于纯 W8A8（24.4%），且波形 cos 0.987 已有可闻噪声风险；若追求 PCM 保真，仍建议默认保留 Codec FP16。要达到 RTF < 1 需要 INT4 量化或修复 RKNPU 多核后重排并行。
+Talker 稳态已实时（RTF 0.708），端到端剩余延迟全部在 Codec。auto-hybrid 的收益（12.7%）明显低于纯 W8A8（24.4%），且波形 cos 0.987 已有可闻噪声风险；若追求 PCM 保真，仍建议默认保留 Codec FP16。要端到端 RTF < 1，Codec 需压到 186 ms 以内，需要 INT4 量化或修复 RKNPU 多核后重排并行。

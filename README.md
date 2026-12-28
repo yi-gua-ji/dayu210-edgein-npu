@@ -25,7 +25,7 @@
 | DecisionHead（C vs PyTorch） | logits 最大误差 4.2e-7 |
 | 48-token 声学编码（NPU） | FP16 343 ms；W8A8 119 ms |
 | 板端 8 层声学特征 vs 官方 | cosine 0.9348（W8A8 量化） |
-| 原生语音 Talker（8 帧） | FP16 融合稳态 RTF 1.65；混合 W8A8 稳态 RTF 1.26 |
+| 原生语音 Talker（8 帧稳态） | FP16 融合 600.6 ms（RTF 0.938）；mix3 混合 W8A8 453.5 ms（RTF 0.708） |
 
 数据口径与对照实验见 `docs/`，交互式讲解见 `docs/optimization-roadmap.html` 和 `docs/npu-utilization-explainer.html`。
 
@@ -106,7 +106,7 @@ python src/e76_pc_duplex.py --tts        # 麦克风 → 决策 → 语音朗读
 - **RKNPU 0.9.8 多核静默数值错误**：单核 `CORE_0` 仍存在约 0.1% 单字节大误差，多核还可能触发 `failed to submit`；当前默认单核规避。最小复现 `src/rk_repeat.c` 与提交材料已备好，等待 Rockchip 修复用户态 runtime。
 - **W8A8 声学模型**：提速 2.88×，但在部分工作点下声学概率会翻转，默认仍使用 FP16。
 - **真实打断待验收**：官方声学链路已接入常驻服务，但仍以单帧真实语音 mel 与回放隐藏态验证，需在连续对话中验收语义打断。
-- **原生语音输出未实时**：Talker + Codec 板端已打通 E6 隐藏态到 PCM（cos 0.999955 / 0.999945）；Talker 经融合与混合 W8A8 后稳态 RTF 从 2.91 降到 1.26，Codec auto-hybrid 542 ms（cos 0.98685），端到端约 RTF 2.11（若保留 Codec FP16 保真则为 2.38）；当前交互语音仍由 PC TTS 承担。
+- **原生语音输出未实时**：Talker + Codec 板端已打通 E6 隐藏态到 PCM（cos 0.999955 / 0.999945）；Talker 经融合与混合 W8A8 后 8 帧稳态 453.5 ms（RTF 0.708，已实时），但 Codec auto-hybrid 仍需 542 ms（cos 0.98685），端到端约 RTF 1.556（保真 FP16 为 1.680）；当前交互语音仍由 PC TTS 承担。
 
 ## 目录结构
 
