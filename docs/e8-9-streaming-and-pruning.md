@@ -33,15 +33,15 @@
 
 ## 3. 端到端流式集成与预热收益
 
-`src/e89_codec_stream.h` 提供 1 帧 Codec 解码器（16 int32 codes → 1920 fp32 PCM），接入 `src/e84_talker_fused.c`：每帧 Talker 产出 codes 后立即解码并写出 PCM。`E84_WARMUP=1` 在计时前预加载全部 56 个 Talker RKNN 上下文。Talker 采用 mix3（稳态 453.5 ms / 8 帧）：
+`src/e89_codec_stream.h` 提供 1 帧 Codec 解码器（16 int32 codes → 1920 fp32 PCM），接入 `src/e84_talker_fused.c`：每帧 Talker 产出 codes 后立即解码并写出 PCM。`E84_WARMUP=1` 在计时前预加载全部 56 个 Talker RKNN 上下文。Talker 采用 mix3（后续帧边际 453.5 ms / 8 帧，单轮含首帧约 688 ms）：
 
 | 配置 | 首帧音频延迟 | 8 帧总耗时 | 总 RTF |
 |---|---:|---:|---:|
 | 未预热 + 1 帧流式 | 915.8 ms | 2051.4 ms | 3.205 |
 | **预热 + 1 帧流式** | **396.9 ms** | 1519.1 ms | 2.373 |
-| 预热 + 8 帧整块（Codec hybrid） | ~995.7 ms | **995.7 ms** | **1.556** |
+| 预热 + 8 帧整块（Codec hybrid） | ~995.7 ms（连续边际；单轮约 1230 ms） | **995.7 ms** | **1.556**（单轮 1.922） |
 
-首帧 915.8 ms 中约 764 ms 是 RKNN 上下文懒加载，预热后首帧延迟降 57%（396.9 ms = Talker 首帧 10 prefix token ~294.9 ms + Codec 1 帧 102.0 ms）。**预热比缩小分块更能降低首帧延迟**；常驻服务应在启动时预热 Talker/Codec 全部上下文。
+首帧 915.8 ms 中约 530 ms 是 RKNN 上下文懒加载（E8.10 修正口径），预热后首帧延迟降 57%（396.9 ms = Talker 首帧 10 prefix token ~294.9 ms + Codec 1 帧 102.0 ms）。**预热比缩小分块更能降低首帧延迟**；常驻服务应在启动时预热 Talker/Codec 全部上下文。
 
 ## 4. 轻量 Vocoder 消融（`src/e89_codec_prune.py`）
 

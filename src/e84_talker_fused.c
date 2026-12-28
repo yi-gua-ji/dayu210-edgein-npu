@@ -6,6 +6,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <pthread.h>
 #include "rknn_api.h"
 static double now_ms(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return ts.tv_sec*1000.0+ts.tv_nsec/1e6;}
 
@@ -39,6 +40,7 @@ static unsigned short f2half(float f){
     return (unsigned short)(s|((unsigned int)ne<<10)|(m>>13));
 }
 #include "e89_codec_stream.h"
+static int g_core=0, g_codec_core=1;
 static int g_prof_on=0, g_cat=0;
 static double g_prof[3], g_cat_ms[8], g_init_ms=0, g_load_ms=0; static long g_cat_cnt[8], g_rk_calls=0, g_init_cnt=0, g_load_cnt=0;
 static float *load_f32(const char *dir, const char *name, size_t n){
@@ -61,7 +63,7 @@ static RK *rk_get(const char *dir, const char *name, int in_e, int out_e){
     char p[640]; snprintf(p,sizeof(p),"%s/%s.rknn",dir,name);
     RK *r=&g_rk[g_nrk++]; snprintf(r->name,sizeof(r->name),"%s",name);
     r->in_e=in_e; r->out_e=out_e;
-    if(rknn_init(&r->ctx,p,0,0,NULL)<0 || rknn_set_core_mask(r->ctx,RKNN_NPU_CORE_0)<0){
+    if(rknn_init(&r->ctx,p,0,0,NULL)<0 || rknn_set_core_mask(r->ctx,codec_core_mask(g_core))<0){
         printf("rknn_init FAIL %s\n",p);return NULL;
     }
     rknn_tensor_attr ia,oa; memset(&ia,0,sizeof(ia)); memset(&oa,0,sizeof(oa));
@@ -251,9 +253,47 @@ static void forward_tokens(const char *dir, int rpred, Cache *Cs, const float *i
     }
 }
 
+#define SMAXB 2
+typedef struct {
+    CodecN cd; int B, init_ok;
+    int ready[SMAXB], done[SMAXB], slot;
+    int codes[SMAXB][4*16];
+    float pcm[SMAXB][4*1920];
+    pthread_mutex_t mu; pthread_cond_t cv;
+    int stop; FILE *fp;
+    double t0, first_audio_ms, codec_sum; int blocks;
+} StreamCtx;
+static void *codec_thread(void *p){
+    StreamCtx *s=(StreamCtx*)p;
+    int cur=0;
+    for(;;){
+        pthread_mutex_lock(&s->mu);
+        while(!s->stop && !s->ready[cur]) pthread_cond_wait(&s->cv,&s->mu);
+        if(s->stop && !s->ready[cur]){pthread_mutex_unlock(&s->mu);break;}
+        s->ready[cur]=0;
+        int B=s->B, cb[4*16];
+        memcpy(cb,s->codes[cur],B*16*sizeof(int));
+        pthread_mutex_unlock(&s->mu);
+        double tc=now_ms();
+        codecn_run(&s->cd,cb,s->pcm[cur]);
+        double dc=now_ms()-tc;
+        fwrite(s->pcm[cur],sizeof(float),B*1920,s->fp); fflush(s->fp);
+        pthread_mutex_lock(&s->mu);
+        s->codec_sum+=dc; s->blocks++;
+        if(s->first_audio_ms<0) s->first_audio_ms=now_ms()-s->t0;
+        s->done[cur]=1;
+        pthread_cond_broadcast(&s->cv);
+        pthread_mutex_unlock(&s->mu);
+        cur^=1;
+    }
+    return NULL;
+}
+
 int main(int argc,char**argv){
     if(argc<4){printf("usage: %s <e84_talker_dir> <feat6144.bin> <codes_out.bin>\n",argv[0]);return 1;}
     g_prof_on = getenv("E84_PROF")!=NULL;
+    g_core = getenv("E810_CORE")?atoi(getenv("E810_CORE")):0;
+    g_codec_core = getenv("E810_CODEC_CORE")?atoi(getenv("E810_CODEC_CORE")):1;
     const char *dir=argv[1];
     FILE *f=fopen(argv[2],"rb"); if(!f){printf("missing feat\n");return 1;}
     float feat[6144]; if(fread(feat,sizeof(float),6144,f)!=6144){printf("short feat\n");return 1;}
@@ -288,10 +328,20 @@ int main(int argc,char**argv){
         if(df){fwrite(text,sizeof(float),HID,df);fclose(df);}
     }
     const char *codec_path = getenv("E89_CODEC_RKNN");
-    Codec1 cd; FILE *pcm_fp = NULL;
+    int B = getenv("E89_CODEC_FRAMES")?atoi(getenv("E89_CODEC_FRAMES")):1;
+    int threaded = getenv("E810_THREAD")!=NULL;
+    StreamCtx sx; memset(&sx,0,sizeof(sx));
+    pthread_t cth; int cth_on=0;
     if(codec_path){
-        if(codec1_init(&cd, codec_path)!=0){printf("E89 codec init FAIL %s\n",codec_path);return 1;}
-        pcm_fp=fopen("/data/local/tmp/rkllm-npu/e89_stream_pcm.bin","wb");
+        if(B<1||B>4){printf("bad E89_CODEC_FRAMES\n");return 1;}
+        sx.B=B;
+        if(codecn_init(&sx.cd, codec_path, B, threaded?g_codec_core:0)!=0){
+            printf("E89 codec init FAIL %s\n",codec_path);return 1;
+        }
+        sx.init_ok=1; sx.first_audio_ms=-1;
+        sx.fp=fopen("/data/local/tmp/rkllm-npu/e89_stream_pcm.bin","wb");
+        pthread_mutex_init(&sx.mu,NULL); pthread_cond_init(&sx.cv,NULL);
+        if(threaded){pthread_create(&cth,NULL,codec_thread,&sx);cth_on=1;}
     }
     if(getenv("E84_WARMUP")){
         for(int r=0;r<2;r++){
@@ -308,6 +358,8 @@ int main(int argc,char**argv){
     }
     double first_audio_ms=-1, codec_sum=0;
     double t_start = now_ms();
+    sx.t0 = t_start;
+    int buf_cnt = 0, codec_done = 0; double talker_sum = 0;
     int nframes = getenv("E84_FRAMES") ? atoi(getenv("E84_FRAMES")) : 8;
     if(nframes < 1) nframes = 1;
     int *codes_all = (int*)calloc((size_t)nframes*16, sizeof(int));
@@ -315,6 +367,7 @@ int main(int argc,char**argv){
     float r_in[2*HID], last[HID], sum[HID], frame_in[HID];
     const int gs[5]={1,2,4,7,11}, ge[5]={2,4,7,11,16};
     for(int fr=0; fr<nframes; fr++){
+        double t_fr=now_ms();
         if(fr==0){
             memcpy(inp,prefix,9*HID*sizeof(float));
             for(int i=0;i<HID;i++) inp[9*HID+i]=cbos[i]+text[i];
@@ -363,20 +416,47 @@ int main(int argc,char**argv){
             }
         }
         memcpy(prev,codes,16*sizeof(int));
-        printf("E84 FRAME %d q0=%d eos=%.4f hidden_norm=%.4f\n",fr,q0,el[0],sqrtf(dotf(h,h,HID)));fflush(stdout);
-        if(pcm_fp){
-            double tc=now_ms();
-            float pcm[1920]; codec1_run(&cd, codes, pcm);
-            fwrite(pcm,sizeof(float),1920,pcm_fp); fflush(pcm_fp);
-            double dc=now_ms()-tc; codec_sum+=dc;
-            if(fr==0) first_audio_ms=now_ms()-t_start;
-            printf("E89 STREAM fr=%d codec_ms=%.1f first_audio_ms=%.1f\n",fr,dc,first_audio_ms);fflush(stdout);
+        talker_sum += now_ms()-t_fr;
+        printf("E84 FRAME %d q0=%d eos=%.4f hidden_norm=%.4f talker_ms=%.1f\n",
+               fr,q0,el[0],sqrtf(dotf(h,h,HID)),now_ms()-t_fr);fflush(stdout);
+        if(sx.init_ok){
+            if(!threaded){
+                double tc=now_ms();
+                static int cb[4*16]; static float pcm[4*1920];
+                memcpy(cb,codes,B*16*sizeof(int));
+                codecn_run(&sx.cd,cb,pcm);
+                fwrite(pcm,sizeof(float),B*1920,sx.fp); fflush(sx.fp);
+                double dc=now_ms()-tc; codec_sum+=dc; codec_done++;
+                if(codec_done==1) first_audio_ms=now_ms()-t_start;
+            } else {
+                int slot=sx.slot;
+                pthread_mutex_lock(&sx.mu);
+                while(sx.done[slot]) pthread_cond_wait(&sx.cv,&sx.mu);
+                memcpy(sx.codes[slot]+buf_cnt*16,codes,16*sizeof(int));
+                buf_cnt++;
+                if(buf_cnt==B){
+                    sx.ready[slot]=1; sx.done[slot]=0;
+                    pthread_cond_broadcast(&sx.cv);
+                    sx.slot^=1; buf_cnt=0;
+                }
+                pthread_mutex_unlock(&sx.mu);
+            }
         }
     }
-    if(pcm_fp){
-        fclose(pcm_fp);
-        printf("E89 STREAM DONE frames=%d first_audio_ms=%.1f codec_total_ms=%.1f codec_avg_ms=%.1f\n",
-               nframes,first_audio_ms,codec_sum,codec_sum/nframes);
+    if(sx.init_ok){
+        if(cth_on){
+            pthread_mutex_lock(&sx.mu); sx.stop=1; pthread_cond_broadcast(&sx.cv); pthread_mutex_unlock(&sx.mu);
+            pthread_join(cth,NULL);
+            fclose(sx.fp);
+            printf("E810 PAR DONE frames=%d B=%d core_talker=%d core_codec=%d first_audio_ms=%.1f "
+                   "codec_total_ms=%.1f blocks=%d talker_sum_ms=%.1f\n",
+                   nframes,B,g_core,g_codec_core,sx.first_audio_ms,sx.codec_sum,sx.blocks,talker_sum);
+        } else {
+            fclose(sx.fp);
+            printf("E89 STREAM DONE frames=%d B=%d first_audio_ms=%.1f codec_total_ms=%.1f codec_avg_ms=%.1f\n",
+                   nframes,B,first_audio_ms,codec_sum,
+                   codec_done?codec_sum/codec_done:0);
+        }
     }
     FILE *fo=fopen(argv[3],"wb"); fwrite(codes_all,sizeof(int),(size_t)nframes*16,fo); fclose(fo);
     if(getenv("E84_DBG")){

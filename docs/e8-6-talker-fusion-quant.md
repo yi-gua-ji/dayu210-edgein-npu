@@ -35,7 +35,7 @@ E8.4/E8.5 原生语音闭环 RTF 4.025 中，**冷启动 148 个 RKNN 上下文�
 
 数值验收（首帧 vs PyTorch golden）：L00 hidden cos `0.999996`、final hidden cos `0.999975`、`rp_last` cos `0.999955`，与 E8.4 基线一致；codes 与基线自第 3 个残差码起有分歧，属 FP16 累积误差下的 argmax 翻转（基线自身后 6 个码即翻转）。
 
-性能：8 帧冷启动 `1576.4 ms`（RTF 2.463），`rk_run` `950.8 ms`；无 profiling 的 8/16 帧差分稳态为 **600.6 ms / 8 帧（RTF 0.938）**，冷启动约 `1131 ms`。**合并调用次数本身仅省 ~2% NPU 时间**，因为 M=1 权重读取量未变；收益主要在初始化与文件 I/O。
+性能：8 帧冷启动 `1576.4 ms`（RTF 2.463），`rk_run` `950.8 ms`；无 profiling 的 8/16 帧差分边际成本为 **600.6 ms / 8 帧（RTF 0.938，指后续帧，不含首帧 10 prefix token 额外开销）**。**合并调用次数本身仅省 ~2% NPU 时间**，因为 M=1 权重读取量未变；收益主要在初始化与文件 I/O。
 
 ## 3. W8A8 量化与混合方案（E8.6c）
 
@@ -43,9 +43,9 @@ E8.4/E8.5 原生语音闭环 RTF 4.025 中，**冷启动 148 个 RKNN 上下文�
 
 `src/e84_talker_fused.c` 按 `rknn_tensor_attr.type == RKNN_TENSOR_INT8` 自动选择 INT8 编解码（支持 `AFFINE_ASYMMETRIC` 的 scale/zp 与 `DFP` 的 fl）。
 
-下表 `rk_run` 为 `E84_PROF` 分项累计；**稳态耗时以无 profiling 的 8/16 帧墙钟差分为准**（`E84_PROF` 下数千次 `CLOCK_MONOTONIC` 短区间累计偏差与 RKNN 异步提交使分项之和高于真实墙钟，不能用于推算 RTF）。
+下表 `rk_run` 为 `E84_PROF` 分项累计；**后续帧边际耗时以无 profiling 的 8/16 帧墙钟差分为准**（`E84_PROF` 下数千次 `CLOCK_MONOTONIC` 短区间累计偏差与 RKNN 异步提交使分项之和高于真实墙钟，不能用于推算 RTF）。注意该差分对应第 9～16 帧的边际成本；首帧含 10 个 prefix token，逐帧实测约 291 ms，比普通帧多约 234 ms，因此**单轮 8 帧（预热后，含首帧）约 688 ms**，连续多轮摊薄后才是 453.5 ms / 8 帧。
 
-| 方案 | W8A8 范围 | 首帧 eos | hidden_norm | `rk_run` (ms) | 稳态 ms/8帧 | 稳态 RTF | 精度 |
+| 方案 | W8A8 范围 | 首帧 eos | hidden_norm | `rk_run` (ms) | 后续帧边际 ms/8帧 | 边际 RTF | 精度 |
 |---|---|---:|---:|---:|---:|---:|---|
 | FP16 融合 | 无 | 10.0625 | 93.19 | 921.1 | 600.6 | 0.938 | golden cos 0.999975 |
 | mix1 | qkv+o（14 层） | 9.8750 | 93.84 | 803.2 | — | — | 可用 |
@@ -61,12 +61,12 @@ E8.4/E8.5 原生语音闭环 RTF 4.025 中，**冷启动 148 个 RKNN 上下文�
 ## 4. 端到端现状与剩余路径
 
 ```text
-E6 隐藏态 [0,16,23] → Talker mix3 稳态 453.5 ms (8 帧, RTF 0.708)
+E6 隐藏态 [0,16,23] → Talker mix3 后续帧边际 453.5 ms / 8 帧（单轮含首帧约 688 ms）
   → Codec auto-hybrid 542.2 ms 或 FP16 621.4 ms (8 帧)
-  → 0.64 s PCM，总 RTF ≈ 1.556（保真 FP16 为 1.680；首轮冷启动另加 ~764 ms）
+  → 0.64 s PCM，连续生成边际 RTF ≈ 1.556（单轮约 1.92；保真 FP16 边际 1.680；首轮冷启动另加 ~530 ms）
 ```
 
-相对 E8.5 的 RTF 4.025 已降约 61%；**Talker 本身已进入实时区间**，剩余瓶颈全部在 Codec。下一步：
-1. Codec auto-hybrid 已完成，见 `docs/e8-7-codec-hybrid.md`（542 ms，cos 0.98685），仍需继续压到 < 186 ms 才能端到端 RTF < 1；
-2. 常驻服务预热与流式分句播放，把 ~764 ms 冷启动摊销到多轮对话；
-3. 若需 RTF < 1，需要 Codec INT4 / 混合精度重构或修复 RKNPU 多核后重排并行。
+相对 E8.5 的 RTF 4.025 已降约 61%；**Talker 本身在连续生成时已进入实时区间**，剩余瓶颈主要在 Codec。下一步：
+1. Codec auto-hybrid 已完成，见 `docs/e8-7-codec-hybrid.md`（542 ms，cos 0.98685），仍需继续压到 < 186 ms 才能单核端到端 RTF < 1；
+2. 常驻服务预热与流式分句播放，把 ~530 ms 冷启动摊销到多轮对话；
+3. 多核分工并行见 `docs/e8-10-multicore-pipeline.md`。

@@ -92,7 +92,7 @@ tr:hover td{background:#1a2543}
   <div class="kpi"><div class="lbl">声学状态更新（1 s 周期）</div><div class="val">613 ms</div><div class="note">编码 343.5 + 前 8 层 270；占周期 61%</div></div>
   <div class="kpi g"><div class="lbl">第 12 层早出决策</div><div class="val">~100 ms</div><div class="note">比完整 token 提前 134 ms（59%）</div></div>
   <div class="kpi"><div class="lbl">完整 token（M=1）</div><div class="val">228 ms</div><div class="note">listen 跳过 LM Head 为 175 ms</div></div>
-  <div class="kpi g"><div class="lbl">Talker 稳态（8 帧）</div><div class="val">453.5 ms</div><div class="note">RTF 0.708，已实时</div></div>
+  <div class="kpi g"><div class="lbl">Talker 后续边际（8 帧）</div><div class="val">453.5 ms</div><div class="note">RTF 0.708；单轮含首帧约 688 ms</div></div>
   <div class="kpi w"><div class="lbl">Codec auto-hybrid（8 帧）</div><div class="val">542.2 ms</div><div class="note">cos 0.98685；保真 FP16 621.4 ms</div></div>
   <div class="kpi b"><div class="lbl">原生语音端到端</div><div class="val">RTF 1.556</div><div class="note">995.7 ms / 0.64 s 音频</div></div>
 </div>
@@ -152,7 +152,7 @@ tr:hover td{background:#1a2543}
     <button class="cb" data-v="fp16">FP16 保真 621 ms</button>
     <label style="margin-left:10px">首轮</label>
     <button class="wb on" data-v="0">已预热</button>
-    <button class="wb" data-v="1">含冷启动 +764 ms</button>
+    <button class="wb" data-v="1">含冷启动 +530 ms</button>
     <label style="margin-left:10px">音频时长</label>
     <button class="fb on" data-v="8">0.64 s（8 帧）</button>
     <button class="fb" data-v="24">1.92 s（24 帧）</button>
@@ -182,7 +182,7 @@ tr:hover td{background:#1a2543}
 <div class="card">
   <h2>口径说明</h2>
   <div class="desc" style="margin-bottom:0">
-  ① 所有板端数字均为 DAYU210 / RK3588S、RKNPU 0.9.8、用户态 2.3.2、单核 <code>CORE_0</code> + 4 线程 A76 的实测；② Talker 稳态由无 profiling 的 8/16 帧总耗时差分得到，避免 <code>E84_PROF</code> 数千次短区间计时偏差与 RKNN 异步提交造成的分项叠加高估；③ 首轮冷启动（约 764 ms Talker + 约 1131 ms FP16 融合版）为 60 个 RKNN 上下文懒加载，常驻服务预热一次后摊销；④ 当前实际交互语音仍由 PC SAPI TTS 承担，原生语音链路已完成数值与板端闭环但端到端 RTF 1.556 &gt; 1。
+  ① 所有板端数字均为 DAYU210 / RK3588S、RKNPU 0.9.8、用户态 2.3.2、单核 <code>CORE_0</code> + 4 线程 A76 的实测；② Talker 后续帧边际由无 profiling 的 8/16 帧总耗时差分得到，避免 <code>E84_PROF</code> 数千次短区间计时偏差与 RKNN 异步提交造成的分项叠加高估，首帧含 10 个 prefix token 额外约 234 ms，故单轮 8 帧约 688 ms；③ 首轮冷启动（约 530 ms Talker）为 60 个 RKNN 上下文懒加载，常驻服务预热一次后摊销；④ 多核分核流水见 <code>docs/e8-10-multicore-pipeline.md</code>（双核加速约 1.17×）；⑤ 当前实际交互语音仍由 PC SAPI TTS 承担，原生语音端到端 RTF 1.556（单轮约 1.922）&gt; 1。
   </div>
 </div>
 </div>
@@ -285,10 +285,10 @@ let vCodec='hybrid',vCold=0,vFrames=8;
 function renderVoice(){
   const perFrameTalker=453.5/8, perFrameCodec=(vCodec==='hybrid'?542.2:621.4)/8;
   const talker=perFrameTalker*vFrames, codec=perFrameCodec*vFrames;
-  const cold=vCold?764:0;
+  const cold=vCold?530:0;
   const total=talker+codec+cold;
   const items=[
-    {cls:'init',name:'RKNN 冷启动',ms:cold,detail:'60 个 Talker RKNN 上下文首次 rknn_init 懒加载，8 帧实测差分反推约 764 ms；常驻预热一次后不再支付。'},
+    {cls:'init',name:'RKNN 冷启动',ms:cold,detail:'60 个 Talker RKNN 上下文首次 rknn_init 懒加载，8/16 帧差分反推约 530 ms；常驻预热一次后不再支付。'},
     {cls:'npu',name:'Talker',ms:talker,detail:'mix3（主干 12 层 qkv/o/gate_up W8A8，down 与残差预测器 FP16）+ 融合子图 + norm 预加载；8/16 帧墙钟差分 56.69 ms/帧，首帧 10 prefix token 已含在内。'},
     {cls:'pc',name:'Codec',ms:codec,detail:vCodec==='hybrid'
       ?'auto-hybrid W8A8/FP16，200.1 MB，8 帧 542.21 ms，模拟器波形 cos 0.98685（轻微量化噪声风险）。'
@@ -331,8 +331,8 @@ const ROWS=[
  ['完整单 token（M=1）','生成','228～248 ms','实测','约 4.4 tok/s；含 32 分片 LM Head 约 91 ms（e5.1 / e7-4）'],
  ['listen 跳过 LM Head 单步','生成','173～177 ms','实测','省约 53 ms（23%），13..23 层仍同步补算（e7-4）'],
  ['E6 隐藏态流（层 0/16/23）','语音','~0 ms','实测','内联于 Thinker 前向，每 token 48 KB 推送，无额外计算（e6）'],
- ['Talker 冷启动（首轮一次）','语音','~764 ms','实测','60 个 RKNN 上下文懒加载；8/16 帧差分反推，常驻预热摊销'],
- ['Talker mix3 稳态（8 帧）','语音','453.5 ms','实测','56.69 ms/帧，RTF 0.708；hidden cos 0.9955，rp_last 0.9981（e8-6）'],
+ ['Talker 冷启动（首轮一次）','语音','~530 ms','实测','60 个 RKNN 上下文懒加载；常驻预热摊销（e8-10 修正）'],
+ ['Talker mix3 后续边际（8 帧）','语音','453.5 ms','实测','56.69 ms/帧，RTF 0.708；单轮含首帧约 688 ms；hidden cos 0.9955，rp_last 0.9981（e8-6/8-10）'],
  ['Codec auto-hybrid（8 帧）','语音','542.2 ms','实测','200.1 MB，cos 0.98685；保真 FP16 621.4 ms / cos 0.999945（e8-3/8-7）'],
  ['原生语音端到端（8 帧 / 0.64 s）','语音','995.7 ms','实测','RTF 1.556；保真 Codec 为 1074.9 ms / RTF 1.680（e8-6/8-7）'],
  ['PC SAPI TTS 朗读','生成','PC 侧','—','当前实际交互语音由 PC TTS 承担，板端仅流式输出文本 token']

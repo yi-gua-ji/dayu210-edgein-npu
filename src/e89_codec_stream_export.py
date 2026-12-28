@@ -18,9 +18,10 @@ sys.path.insert(0, ROOT + "/bf16")
 from codec_edgeinstant import EdgeInstantCodecDecoder
 
 N = int(os.environ.get("E89_FRAMES", "1"))
+HYBRID = os.environ.get("E89_HYBRID", "0") == "1"
 ONNX = ROOT + f"/out/edgein_codec_f{N}.onnx"
 CLEAN = ONNX.replace(".onnx", "_clean.onnx")
-RKNN_P = ROOT + f"/out/edgein_codec_f{N}_fp16.rknn"
+RKNN_P = ROOT + f"/out/edgein_codec_f{N}_{'hybrid' if HYBRID else 'fp16'}.rknn"
 cfg = json.load(open(ROOT + "/bf16/config.json"))
 stored = load_file(ROOT + "/bf16/model-duplex.safetensors")
 cw_all = {k[len("codec."):]: v for k, v in stored.items() if k.startswith("codec.")}
@@ -66,9 +67,26 @@ onnx.save(m, CLEAN)
 print(f"E89 ONNX f{N} size={os.path.getsize(CLEAN)/1e6:.1f}MB", flush=True)
 
 r = RKNN(verbose=False)
-r.config(target_platform="rk3588", float_dtype="float16")
-assert r.load_onnx(CLEAN) == 0
-assert r.build(do_quantization=False) == 0
+if HYBRID:
+    cal_dir = ROOT + f"/e89_calib_f{N}"
+    os.makedirs(cal_dir, exist_ok=True)
+    lines = []
+    codes_all = np.fromfile(ROOT + "/out/e81_codes.bin", np.int64).reshape(1, -1, 16)
+    for i in range(32):
+        st = (i * 3) % (codes_all.shape[1] - N - 1)
+        p = f"{cal_dir}/codes_{i:02d}.npy"
+        np.save(p, codes_all[:, st:st + N].astype(np.int32))
+        lines.append(p)
+    cal_txt = f"{cal_dir}/dataset.txt"
+    open(cal_txt, "w").write("\n".join(lines) + "\n")
+    r.config(target_platform="rk3588", quantized_dtype="w8a8", quantized_algorithm="normal",
+             quantized_hybrid_level=1, auto_hybrid_cos_thresh=0.995)
+    assert r.load_onnx(CLEAN) == 0
+    assert r.build(do_quantization=True, dataset=cal_txt) == 0
+else:
+    r.config(target_platform="rk3588", float_dtype="float16")
+    assert r.load_onnx(CLEAN) == 0
+    assert r.build(do_quantization=False) == 0
 r.export_rknn(RKNN_P)
 r.release()
-print(f"E89 RKNN f{N} size={os.path.getsize(RKNN_P)/1e6:.1f}MB", flush=True)
+print(f"E89 RKNN f{N} hybrid={HYBRID} size={os.path.getsize(RKNN_P)/1e6:.1f}MB", flush=True)
