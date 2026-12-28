@@ -53,7 +53,7 @@ CodecStream._step(codes[1,1,16]) → 1920 samples PCM
 
 ## E8.2 待查项
 
-流式 `CodecStream._step` 与整段 `codec(codes)` 对同一组 64 帧 codes 的解码对照：`cos=0.987657`、`maxdiff=2.0`、`rms_diff=0.157`。发布包注释声称两者应一致到 bf16 舍入量级，当前偏差偏大，需在 E8.2 对照官方 CUDA graph 捕获路径与 sliding window mask 实现；该项不影响 E8.1 参考链路跑通。
+初测流式 `CodecStream._step` 与整段 `codec(codes)` 的 `cos=0.987657`、`maxdiff=2.0`，已定位为**诊断脚本自身的反量化键错误**：`int8_scale` 字典键未先去掉 `codec.` 前缀，导致 62 个 INT8 权重全部跳过反量化，整段与流式均饱和到 ±1（RMS≈0.9996），该 cosine 只是未反量化状态下的巧合。E8.1 的 `dequant` 实现正确（重跑 8 帧 `peak=0.3477`、`rms=0.0813`）。修正后的对照脚本 `src/e82_codec_verify.py` 已就位，待 chunge 恢复后复验真实一致性。
 
 ## 下一步
 
