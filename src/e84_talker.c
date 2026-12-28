@@ -37,18 +37,23 @@ static unsigned short f2half(float f){
     if(ne>=31)return (unsigned short)(s|0x7c00u);
     return (unsigned short)(s|((unsigned int)ne<<10)|(m>>13));
 }
+static int g_prof_on=0, g_cat=0;
+static double g_prof[3], g_cat_ms[8], g_init_ms=0, g_load_ms=0; static long g_cat_cnt[8], g_rk_calls=0, g_init_cnt=0, g_load_cnt=0;
 static float *load_f32(const char *dir, const char *name, size_t n){
+    double t0=g_prof_on?now_ms():0;
     char p[640]; snprintf(p,sizeof(p),"%s/%s.bin",dir,name);
     FILE *f=fopen(p,"rb"); if(!f){printf("missing %s\n",p);return NULL;}
     float *a=(float*)malloc(n*sizeof(float));
     if(fread(a,sizeof(float),n,f)!=n){fclose(f);free(a);printf("short %s\n",p);return NULL;}
-    fclose(f); return a;
+    fclose(f); if(g_prof_on){g_load_ms+=now_ms()-t0; g_load_cnt++;}
+    return a;
 }
 typedef struct { char name[128]; rknn_context ctx; rknn_tensor_mem *im,*om; int in_e,out_e; } RK;
 static RK g_rk[MAXRK]; static int g_nrk=0;
 static RK *rk_get(const char *dir, const char *name, int in_e, int out_e){
     for(int i=0;i<g_nrk;i++) if(strcmp(g_rk[i].name,name)==0) return &g_rk[i];
     if(g_nrk>=MAXRK){printf("too many rknn\n");return NULL;}
+    double t0=g_prof_on?now_ms():0;
     char p[640]; snprintf(p,sizeof(p),"%s/%s.rknn",dir,name);
     RK *r=&g_rk[g_nrk++]; snprintf(r->name,sizeof(r->name),"%s",name);
     r->in_e=in_e; r->out_e=out_e;
@@ -63,14 +68,23 @@ static RK *rk_get(const char *dir, const char *name, int in_e, int out_e){
     size_t osz=oa.size_with_stride?oa.size_with_stride:out_e*2;
     r->im=rknn_create_mem(r->ctx,isz); r->om=rknn_create_mem(r->ctx,osz);
     rknn_set_io_mem(r->ctx,r->im,&ia); rknn_set_io_mem(r->ctx,r->om,&oa);
+    if(g_prof_on){g_init_ms+=now_ms()-t0; g_init_cnt++;}
     return r;
 }
 static void rk_run(RK *r, const float *in, float *out){
+    double t0=g_prof_on?now_ms():0;
     unsigned short *ip=(unsigned short*)r->im->virt_addr;
     for(int i=0;i<r->in_e;i++) ip[i]=f2half(in[i]);
+    double t1=g_prof_on?now_ms():0;
     rknn_run(r->ctx,NULL);
+    double t2=g_prof_on?now_ms():0;
     unsigned short *op=(unsigned short*)r->om->virt_addr;
     for(int i=0;i<r->out_e;i++) out[i]=half2f(op[i]);
+    if(g_prof_on){
+        double t3=now_ms();
+        g_prof[0]+=t1-t0; g_prof[1]+=t2-t1; g_prof[2]+=t3-t2;
+        g_cat_ms[g_cat]+=t3-t0; g_cat_cnt[g_cat]++; g_rk_calls++;
+    }
 }
 static void rmsnorm(const float *x, const float *w, float *o, int n){
     float s=0; for(int i=0;i<n;i++) s+=x[i]*x[i];
@@ -117,6 +131,7 @@ static void qwen_step(const char *dir, int layer, int rpred, Cache *C,
         if(df){fwrite(x,sizeof(float),HID,df);fclose(df);}
     }
     rmsnorm(x,wln,xn,HID);
+    g_cat=1;
     snprintf(tag,sizeof(tag),"%s%d_self_attn_q_proj",pfx,layer); rk_run(rk_get(dir,tag,HID,QDIM),xn,q);
     snprintf(tag,sizeof(tag),"%s%d_self_attn_k_proj",pfx,layer); rk_run(rk_get(dir,tag,HID,KVDIM),xn,k);
     snprintf(tag,sizeof(tag),"%s%d_self_attn_v_proj",pfx,layer); rk_run(rk_get(dir,tag,HID,KVDIM),xn,v);
@@ -159,6 +174,7 @@ static void qwen_step(const char *dir, int layer, int rpred, Cache *C,
         FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_ATT00.bin","wb");
         if(df){fwrite(att,sizeof(float),QDIM,df);fclose(df);}
     }
+    g_cat=2;
     snprintf(tag,sizeof(tag),"%s%d_self_attn_o_proj",pfx,layer); rk_run(rk_get(dir,tag,QDIM,HID),att,o);
     if(!rpred && layer==0 && pos==9 && getenv("E84_DBG")){
         FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_O00.bin","wb");
@@ -170,9 +186,11 @@ static void qwen_step(const char *dir, int layer, int rpred, Cache *C,
         if(df){fwrite(x,sizeof(float),HID,df);fclose(df);}
     }
     rmsnorm(x,wpl,xn,HID);
+    g_cat=3;
     snprintf(tag,sizeof(tag),"%s%d_mlp_gate_proj",pfx,layer); rk_run(rk_get(dir,tag,HID,ffn),xn,g);
     snprintf(tag,sizeof(tag),"%s%d_mlp_up_proj",pfx,layer);   rk_run(rk_get(dir,tag,HID,ffn),xn,u);
     for(int i=0;i<ffn;i++) act[i]=g[i]/(1.0f+expf(-g[i]))*u[i];
+    g_cat=4;
     snprintf(tag,sizeof(tag),"%s%d_mlp_down_proj",pfx,layer); rk_run(rk_get(dir,tag,ffn,HID),act,d);
     for(int i=0;i<HID;i++) x[i]+=d[i];
     if(!rpred && pos==9 && getenv("E84_DBG")){
@@ -194,6 +212,7 @@ static void forward_tokens(const char *dir, int rpred, Cache *Cs, const float *i
 
 int main(int argc,char**argv){
     if(argc<4){printf("usage: %s <e84_talker_dir> <feat6144.bin> <codes_out.bin>\n",argv[0]);return 1;}
+    g_prof_on = getenv("E84_PROF")!=NULL;
     const char *dir=argv[1];
     FILE *f=fopen(argv[2],"rb"); if(!f){printf("missing feat\n");return 1;}
     float feat[6144]; if(fread(feat,sizeof(float),6144,f)!=6144){printf("short feat\n");return 1;}
@@ -217,7 +236,7 @@ int main(int argc,char**argv){
         RC[l].vc=(float*)calloc((size_t)16*KVDIM,sizeof(float));
     }
     float text[HID], inp[10*HID], h[HID], ql[2048], el[1];
-    rk_run(rtext,feat,text);
+    g_cat=0; rk_run(rtext,feat,text);
     if(getenv("E84_DBG")){
         FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_text.bin","wb");
         if(df){fwrite(text,sizeof(float),HID,df);fclose(df);}
@@ -248,7 +267,7 @@ int main(int argc,char**argv){
             FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_hidden.bin","wb");
             if(df){fwrite(h,sizeof(float),HID,df);fclose(df);}
         }
-        rk_run(rq0,h,ql); rk_run(reos,h,el);
+        g_cat=0; rk_run(rq0,h,ql); rk_run(reos,h,el);
         int q0=0; for(int i=1;i<2048;i++) if(ql[i]>ql[q0])q0=i;
         int *codes = codes_all + fr*16; codes[0]=q0;
         for(int l=0;l<2;l++) RC[l].len=0;
@@ -267,7 +286,7 @@ int main(int argc,char**argv){
             for(int c=gs[k];c<ge[k];c++){
                 char nn[96]; snprintf(nn,sizeof(nn),"T_residual_predictor_heads_%d",c-1);
                 RK *rh=rk_get(dir,nn,HID,2048);
-                float lg[2048]; rk_run(rh,last,lg);
+                float lg[2048]; g_cat=5; rk_run(rh,last,lg);
                 int best=0; for(int i=1;i<2048;i++) if(lg[i]>lg[best])best=i;
                 codes[c]=best;
                 float *e=emb[c]+(size_t)best*HID;
@@ -286,7 +305,19 @@ int main(int argc,char**argv){
         FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_rp_codes.bin","wb");
         if(df){fwrite(codes_all,sizeof(int),16,df);fclose(df);}
     }
-    printf("E84 DONE frames=%d total_ms=%.1f rtf_talker=%.3f\n",nframes,now_ms()-t_start,
-           (now_ms()-t_start)/1000.0/(nframes*0.08));
+    double total_ms=now_ms()-t_start;
+    printf("E84 DONE frames=%d total_ms=%.1f rtf_talker=%.3f\n",nframes,total_ms,
+           total_ms/1000.0/(nframes*0.08));
+    if(g_prof_on){
+        const char *cn[6]={"misc","qkv","o_proj","gate_up","down","res_heads"};
+        double sum_rk=0; for(int i=0;i<6;i++) sum_rk+=g_cat_ms[i];
+        printf("E84 PROF rk_calls=%ld rk_total=%.1f (%.1f%%) cpu_other=%.1f (%.1f%%)\n",
+               g_rk_calls,sum_rk,100.0*sum_rk/total_ms,total_ms-sum_rk,100.0*(total_ms-sum_rk)/total_ms);
+        printf("E84 PROF split: f2half=%.1f rknn_run=%.1f half2f=%.1f\n",g_prof[0],g_prof[1],g_prof[2]);
+        printf("E84 PROF lazy_init: cnt=%ld ms=%.1f (%.1f%%)  load_f32: cnt=%ld ms=%.1f (%.1f%%)\n",
+               g_init_cnt,g_init_ms,100.0*g_init_ms/total_ms,g_load_cnt,g_load_ms,100.0*g_load_ms/total_ms);
+        for(int i=0;i<6;i++) printf("E84 PROF cat[%s] cnt=%ld ms=%.1f (%.1f%%)\n",
+               cn[i],g_cat_cnt[i],g_cat_ms[i],100.0*g_cat_ms[i]/total_ms);
+    }
     return 0;
 }
