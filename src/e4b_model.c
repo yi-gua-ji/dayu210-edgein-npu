@@ -836,6 +836,7 @@ static void *dual_worker(void *p) {
     return NULL;
 }
 
+#ifndef E4B_NO_MAIN
 int main(int argc, char **argv) {
     // RK3588 = 4x A76 + 4x A55; default to 4 big cores unless overridden.
     if (!getenv("OMP_NUM_THREADS")) omp_set_num_threads(4);
@@ -1069,3 +1070,4 @@ int main(int argc, char **argv) {
     }
     return 0;
 }
+#endif // E4B_NO_MAIN
