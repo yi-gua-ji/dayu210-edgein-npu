@@ -38,6 +38,7 @@ static unsigned short f2half(float f){
     if(ne>=31)return (unsigned short)(s|0x7c00u);
     return (unsigned short)(s|((unsigned int)ne<<10)|(m>>13));
 }
+#include "e89_codec_stream.h"
 static int g_prof_on=0, g_cat=0;
 static double g_prof[3], g_cat_ms[8], g_init_ms=0, g_load_ms=0; static long g_cat_cnt[8], g_rk_calls=0, g_init_cnt=0, g_load_cnt=0;
 static float *load_f32(const char *dir, const char *name, size_t n){
@@ -286,6 +287,26 @@ int main(int argc,char**argv){
         FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_text.bin","wb");
         if(df){fwrite(text,sizeof(float),HID,df);fclose(df);}
     }
+    const char *codec_path = getenv("E89_CODEC_RKNN");
+    Codec1 cd; FILE *pcm_fp = NULL;
+    if(codec_path){
+        if(codec1_init(&cd, codec_path)!=0){printf("E89 codec init FAIL %s\n",codec_path);return 1;}
+        pcm_fp=fopen("/data/local/tmp/rkllm-npu/e89_stream_pcm.bin","wb");
+    }
+    if(getenv("E84_WARMUP")){
+        for(int r=0;r<2;r++){
+            const char *pfx = r ? "T_residual_predictor_backbone_layers_" : "T_backbone_layers_";
+            const char *fpfx = r ? "F_rp_L" : "F_backbone_L";
+            for(int l=0;l<(r?2:NL);l++){
+                char tag[96]; int ffn = r ? RFFN : FFN;
+                snprintf(tag,sizeof(tag),"%s%02d_qkv",fpfx,l); rk_get(dir,tag,HID,QKV);
+                snprintf(tag,sizeof(tag),"%s%02d_gate_up",fpfx,l); rk_get(dir,tag,HID,2*ffn);
+                snprintf(tag,sizeof(tag),"%s%d_self_attn_o_proj",pfx,l); rk_get(dir,tag,QDIM,HID);
+                snprintf(tag,sizeof(tag),"%s%d_mlp_down_proj",pfx,l); rk_get(dir,tag,ffn,HID);
+            }
+        }
+    }
+    double first_audio_ms=-1, codec_sum=0;
     double t_start = now_ms();
     int nframes = getenv("E84_FRAMES") ? atoi(getenv("E84_FRAMES")) : 8;
     if(nframes < 1) nframes = 1;
@@ -343,6 +364,19 @@ int main(int argc,char**argv){
         }
         memcpy(prev,codes,16*sizeof(int));
         printf("E84 FRAME %d q0=%d eos=%.4f hidden_norm=%.4f\n",fr,q0,el[0],sqrtf(dotf(h,h,HID)));fflush(stdout);
+        if(pcm_fp){
+            double tc=now_ms();
+            float pcm[1920]; codec1_run(&cd, codes, pcm);
+            fwrite(pcm,sizeof(float),1920,pcm_fp); fflush(pcm_fp);
+            double dc=now_ms()-tc; codec_sum+=dc;
+            if(fr==0) first_audio_ms=now_ms()-t_start;
+            printf("E89 STREAM fr=%d codec_ms=%.1f first_audio_ms=%.1f\n",fr,dc,first_audio_ms);fflush(stdout);
+        }
+    }
+    if(pcm_fp){
+        fclose(pcm_fp);
+        printf("E89 STREAM DONE frames=%d first_audio_ms=%.1f codec_total_ms=%.1f codec_avg_ms=%.1f\n",
+               nframes,first_audio_ms,codec_sum,codec_sum/nframes);
     }
     FILE *fo=fopen(argv[3],"wb"); fwrite(codes_all,sizeof(int),(size_t)nframes*16,fo); fclose(fo);
     if(getenv("E84_DBG")){
