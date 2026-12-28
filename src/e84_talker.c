@@ -5,7 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 #include "rknn_api.h"
+static double now_ms(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return ts.tv_sec*1000.0+ts.tv_nsec/1e6;}
 
 #define HID 1024
 #define QDIM 2048
@@ -177,6 +179,10 @@ static void qwen_step(const char *dir, int layer, int rpred, Cache *C,
         char p[128]; snprintf(p,sizeof(p),"/data/local/tmp/rkllm-npu/e84_L%02d.bin",layer);
         FILE *df=fopen(p,"wb"); if(df){fwrite(x,sizeof(float),HID,df);fclose(df);}
     }
+    if(rpred && pos==1 && getenv("E84_DBG")){
+        char p[128]; snprintf(p,sizeof(p),"/data/local/tmp/rkllm-npu/e84_rp_L%02d.bin",layer);
+        FILE *df=fopen(p,"wb"); if(df){fwrite(x,sizeof(float),HID,df);fclose(df);}
+    }
     free(wln);free(wpl);free(wq);free(wk);
 }
 static void forward_tokens(const char *dir, int rpred, Cache *Cs, const float *in, int ntok, int pos0, float *last){
@@ -192,6 +198,8 @@ int main(int argc,char**argv){
     FILE *f=fopen(argv[2],"rb"); if(!f){printf("missing feat\n");return 1;}
     float feat[6144]; if(fread(feat,sizeof(float),6144,f)!=6144){printf("short feat\n");return 1;}
     fclose(f);
+    float *wnorm=load_f32(dir,"w_backbone_norm_weight",HID);
+    float *wrnorm=load_f32(dir,"w_residual_predictor_backbone_norm_weight",HID);
     float *prefix=load_f32(dir,"w_prefix",9*HID);
     float *cbos=load_f32(dir,"w_codec_bos",HID);
     float *emb[16]; char nm[128];
@@ -214,39 +222,71 @@ int main(int argc,char**argv){
         FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_text.bin","wb");
         if(df){fwrite(text,sizeof(float),HID,df);fclose(df);}
     }
-    memcpy(inp,prefix,9*HID*sizeof(float));
-    for(int i=0;i<HID;i++) inp[9*HID+i]=cbos[i]+text[i];
-    forward_tokens(dir,0,C,inp,10,0,h);
-    if(getenv("E84_DBG")){
-        FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_hidden.bin","wb");
-        if(df){fwrite(h,sizeof(float),HID,df);fclose(df);}
-    }
-    rk_run(rq0,h,ql); rk_run(reos,h,el);
-    int q0=0; for(int i=1;i<2048;i++) if(ql[i]>ql[q0])q0=i;
-    printf("E84 FRAME0 q0=%d eos=%.4f hidden_norm=%.4f\n",q0,el[0],sqrtf(dotf(h,h,HID)));fflush(stdout);
-
-    int codes[16]; codes[0]=q0;
-    float r_in[2*HID], last[HID], sum[HID];
-    memcpy(r_in,h,HID*sizeof(float));
-    memcpy(r_in+HID,emb[0]+(size_t)q0*HID,HID*sizeof(float));
-    forward_tokens(dir,1,RC,r_in,2,0,last);
+    double t_start = now_ms();
+    int nframes = getenv("E84_FRAMES") ? atoi(getenv("E84_FRAMES")) : 8;
+    if(nframes < 1) nframes = 1;
+    int *codes_all = (int*)calloc((size_t)nframes*16, sizeof(int));
+    int prev[16] = {0};
+    float r_in[2*HID], last[HID], sum[HID], frame_in[HID];
     const int gs[5]={1,2,4,7,11}, ge[5]={2,4,7,11,16};
-    for(int k=0;k<5;k++){
-        memset(sum,0,HID*sizeof(float));
-        for(int c=gs[k];c<ge[k];c++){
-            char nn[96]; snprintf(nn,sizeof(nn),"T_residual_predictor_heads_%d",c-1);
-            RK *rh=rk_get(dir,nn,HID,2048);
-            float lg[2048]; rk_run(rh,last,lg);
-            int best=0; for(int i=1;i<2048;i++) if(lg[i]>lg[best])best=i;
-            codes[c]=best;
-            float *e=emb[c]+(size_t)best*HID;
-            for(int i=0;i<HID;i++) sum[i]+=e[i];
+    for(int fr=0; fr<nframes; fr++){
+        if(fr==0){
+            memcpy(inp,prefix,9*HID*sizeof(float));
+            for(int i=0;i<HID;i++) inp[9*HID+i]=cbos[i]+text[i];
+            forward_tokens(dir,0,C,inp,10,0,h);
+        } else {
+            memset(frame_in,0,HID*sizeof(float));
+            for(int c=0;c<16;c++){
+                float *e=emb[c]+(size_t)prev[c]*HID;
+                for(int i=0;i<HID;i++) frame_in[i]+=e[i];
+            }
+            for(int i=0;i<HID;i++) frame_in[i]+=text[i];
+            forward_tokens(dir,0,C,frame_in,1,9+fr,h);
         }
-        if(k<4){
-            forward_tokens(dir,1,RC,sum,1,2+k,last);
+        rmsnorm(h,wnorm,h,HID);
+        if(fr==0 && getenv("E84_DBG")){
+            FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_hidden.bin","wb");
+            if(df){fwrite(h,sizeof(float),HID,df);fclose(df);}
         }
+        rk_run(rq0,h,ql); rk_run(reos,h,el);
+        int q0=0; for(int i=1;i<2048;i++) if(ql[i]>ql[q0])q0=i;
+        int *codes = codes_all + fr*16; codes[0]=q0;
+        for(int l=0;l<2;l++) RC[l].len=0;
+        memcpy(r_in,h,HID*sizeof(float));
+        memcpy(r_in+HID,emb[0]+(size_t)q0*HID,HID*sizeof(float));
+        forward_tokens(dir,1,RC,r_in,2,0,last);
+        rmsnorm(last,wrnorm,last,HID);
+        if(fr==0 && getenv("E84_DBG")){
+            FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_rp_in.bin","wb");
+            if(df){fwrite(r_in,sizeof(float),2*HID,df);fclose(df);}
+            df=fopen("/data/local/tmp/rkllm-npu/e84_rp_last.bin","wb");
+            if(df){fwrite(last,sizeof(float),HID,df);fclose(df);}
+        }
+        for(int k=0;k<5;k++){
+            memset(sum,0,HID*sizeof(float));
+            for(int c=gs[k];c<ge[k];c++){
+                char nn[96]; snprintf(nn,sizeof(nn),"T_residual_predictor_heads_%d",c-1);
+                RK *rh=rk_get(dir,nn,HID,2048);
+                float lg[2048]; rk_run(rh,last,lg);
+                int best=0; for(int i=1;i<2048;i++) if(lg[i]>lg[best])best=i;
+                codes[c]=best;
+                float *e=emb[c]+(size_t)best*HID;
+                for(int i=0;i<HID;i++) sum[i]+=e[i];
+            }
+            if(k<4){
+                forward_tokens(dir,1,RC,sum,1,2+k,last);
+                rmsnorm(last,wrnorm,last,HID);
+            }
+        }
+        memcpy(prev,codes,16*sizeof(int));
+        printf("E84 FRAME %d q0=%d eos=%.4f hidden_norm=%.4f\n",fr,q0,el[0],sqrtf(dotf(h,h,HID)));fflush(stdout);
     }
-    FILE *fo=fopen(argv[3],"wb"); fwrite(codes,sizeof(int),16,fo); fclose(fo);
-    printf("E84 CODES"); for(int i=0;i<16;i++) printf(" %d",codes[i]); printf("\n");
+    FILE *fo=fopen(argv[3],"wb"); fwrite(codes_all,sizeof(int),(size_t)nframes*16,fo); fclose(fo);
+    if(getenv("E84_DBG")){
+        FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_rp_codes.bin","wb");
+        if(df){fwrite(codes_all,sizeof(int),16,df);fclose(df);}
+    }
+    printf("E84 DONE frames=%d total_ms=%.1f rtf_talker=%.3f\n",nframes,now_ms()-t_start,
+           (now_ms()-t_start)/1000.0/(nframes*0.08));
     return 0;
 }

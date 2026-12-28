@@ -63,6 +63,39 @@ with torch.inference_mode():
         dump("hidden", hidden[0]); dump("q0_logits", logits[0, :talker.codebook_size])
         dump("eos_logit", logits[0, talker.codebook_size:])
         dump("history", talker.history_features(prev_codes)[0])
+        if i == 0:
+            rpred = talker.residual_predictor
+            with torch.no_grad():
+                h2 = torch.cat([hidden.unsqueeze(1), rpred.q0_embedding(q0).unsqueeze(1)], dim=1)
+                masks = [torch.zeros(1, 1, 2, 2, device="cuda", dtype=torch.bfloat16)]
+                masks[0][0, 0, 0, 1] = torch.finfo(torch.bfloat16).min
+                masks.extend(torch.zeros(1, 1, 1, n, device="cuda", dtype=torch.bfloat16)
+                             for n in range(3, 2 + len(GROUPS)))
+                np.array(h2[0].float().cpu().numpy(), np.float32).tofile(f"{OUT}/f0_rp_in.bin")
+                rp_saved = []
+                rph = [rpred.backbone.layers[l].register_forward_hook(
+                    lambda m, i, o: rp_saved.append((o[0] if isinstance(o, tuple) else o)[0, 1].detach().float().cpu().numpy()))
+                    for l in range(2)]
+                ro = rpred.backbone(inputs_embeds=h2, past_key_values=None, use_cache=True,
+                                    attention_mask={"full_attention": masks[0]})
+                for h_ in rph: h_.remove()
+                for l, arr in enumerate(rp_saved):
+                    np.array(arr, np.float32).tofile(f"{OUT}/f0_rp_L{l:02d}.bin")
+                cache_r = ro.past_key_values
+                np.array(ro.last_hidden_state[0, -1].float().cpu().numpy(), np.float32).tofile(f"{OUT}/f0_rp_last.bin")
+                rcodes = [int(q0[0])]
+                for k, group in enumerate(GROUPS):
+                    last = ro.last_hidden_state[:, -1]
+                    new = [int(rpred.heads[c - 1](last).argmax(dim=-1)[0]) for c in group]
+                    rcodes += new
+                    if k < len(GROUPS) - 1:
+                        step = sum(rpred.code_embeddings[c - 1](torch.tensor([cd], device="cuda"))
+                                   for c, cd in zip(group, new)).unsqueeze(1)
+                        ro = rpred.backbone(inputs_embeds=step, past_key_values=cache_r, use_cache=True,
+                                            attention_mask={"full_attention": masks[k + 1]})
+                        cache_r = ro.past_key_values
+                np.array(rcodes, np.int32).tofile(f"{OUT}/f0_rp_codes.bin")
+                print("E84 RP CODES", rcodes, flush=True)
         print(f"E84 FRAME {i} read={float(read):.4f} q0={int(q0[0])} "
               f"codes={codes[:8].tolist()} hidden_norm={float(hidden.float().norm()):.4f}", flush=True)
 

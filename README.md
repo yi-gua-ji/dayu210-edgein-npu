@@ -91,6 +91,7 @@ python src/e76_pc_duplex.py --tts        # 麦克风 → 决策 → 语音朗读
 - `docs/e7-6-official-live.md` — 常驻服务接入官方声学链路
 - `docs/e8-0-e8-1-talker-reference.md` — Talker/Codec 权重审计与原生语音参考
 - `docs/e8-3-codec-board.md` — RVQ Codec 导出与板端移植
+- `docs/e8-4-talker-board.md` — Talker 板端移植与原生语音闭环
 
 **正确性与驱动问题**
 - `docs/e7-e70-e71-handoff.md` — Prefill/Decode 状态衔接与长序列漂移
@@ -102,7 +103,7 @@ python src/e76_pc_duplex.py --tts        # 麦克风 → 决策 → 语音朗读
 - **RKNPU 0.9.8 多核静默数值错误**：单核 `CORE_0` 仍存在约 0.1% 单字节大误差，多核还可能触发 `failed to submit`；当前默认单核规避。最小复现 `src/rk_repeat.c` 与提交材料已备好，等待 Rockchip 修复用户态 runtime。
 - **W8A8 声学模型**：提速 2.88×，但在部分工作点下声学概率会翻转，默认仍使用 FP16。
 - **真实打断待验收**：官方声学链路已接入常驻服务，但仍以单帧真实语音 mel 与回放隐藏态验证，需在连续对话中验收语义打断。
-- **原生语音输出未上线**：chunge 上 PyTorch 参考已跑通（RTF 0.396），Codec 已导出并在板端验证（cos 0.999945），Talker 板端移植待做；当前语音输出由 PC TTS 承担。
+- **原生语音输出未实时**：Talker + Codec 板端已打通 E6 隐藏态到 PCM（cos 0.999955 / 0.999945），但 8 帧 RTF 4.025，需投影量化提速；当前交互语音仍由 PC TTS 承担。
 
 ## 目录结构
 
