@@ -60,11 +60,11 @@ E8.4/E8.5 原生语音闭环 RTF 4.025 中，**冷启动 148 个 RKNN 上下文�
 
 ```text
 E6 隐藏态 [0,16,23] → Talker mix3 稳态 807 ms (8 帧)
-  → Codec FP16 RKNN 714 ms (8 帧)
-  → 0.64 s PCM，总 RTF ≈ 2.38（冷启动另加 ~600 ms）
+  → Codec auto-hybrid 542 ms 或 FP16 621 ms (8 帧)
+  → 0.64 s PCM，总 RTF ≈ 2.11（保真 FP16 为 2.38；冷启动另加 ~600 ms）
 ```
 
-相对 E8.5 的 RTF 4.025 已降约 41%，但仍未实时。下一步：
-1. Codec 混合量化（只量化大 Conv/Linear，保留 SnakeBeta / 转置卷积 FP16），目标是 Codec 从 714 ms 降到 ~450–500 ms；
+相对 E8.5 的 RTF 4.025 已降约 48%，但仍未实时。下一步：
+1. Codec auto-hybrid 已完成，见 `docs/e8-7-codec-hybrid.md`（542 ms，cos 0.98685）；
 2. 常驻服务预热与流式分句播放，把 ~600 ms 冷启动摊销到多轮对话；
 3. 若需 RTF < 1，需要 INT4 或修复 RKNPU 多核后重排并行，单纯 W8A8 混合量化不足以达到。

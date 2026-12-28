@@ -94,6 +94,7 @@ python src/e76_pc_duplex.py --tts        # 麦克风 → 决策 → 语音朗读
 - `docs/e8-3-codec-board.md` — RVQ Codec 导出与板端移植
 - `docs/e8-4-talker-board.md` — Talker 板端移植与原生语音闭环
 - `docs/e8-6-talker-fusion-quant.md` — Talker 耗时剖析、投影融合与混合量化
+- `docs/e8-7-codec-hybrid.md` — Codec auto-hybrid 混合量化
 
 **正确性与驱动问题**
 - `docs/e7-e70-e71-handoff.md` — Prefill/Decode 状态衔接与长序列漂移
@@ -105,7 +106,7 @@ python src/e76_pc_duplex.py --tts        # 麦克风 → 决策 → 语音朗读
 - **RKNPU 0.9.8 多核静默数值错误**：单核 `CORE_0` 仍存在约 0.1% 单字节大误差，多核还可能触发 `failed to submit`；当前默认单核规避。最小复现 `src/rk_repeat.c` 与提交材料已备好，等待 Rockchip 修复用户态 runtime。
 - **W8A8 声学模型**：提速 2.88×，但在部分工作点下声学概率会翻转，默认仍使用 FP16。
 - **真实打断待验收**：官方声学链路已接入常驻服务，但仍以单帧真实语音 mel 与回放隐藏态验证，需在连续对话中验收语义打断。
-- **原生语音输出未实时**：Talker + Codec 板端已打通 E6 隐藏态到 PCM（cos 0.999955 / 0.999945）；Talker 经融合与混合 W8A8 后稳态 RTF 从 2.91 降到 1.26，Codec 仍为 1.116，端到端约 RTF 2.38；当前交互语音仍由 PC TTS 承担。
+- **原生语音输出未实时**：Talker + Codec 板端已打通 E6 隐藏态到 PCM（cos 0.999955 / 0.999945）；Talker 经融合与混合 W8A8 后稳态 RTF 从 2.91 降到 1.26，Codec auto-hybrid 542 ms（cos 0.98685），端到端约 RTF 2.11（若保留 Codec FP16 保真则为 2.38）；当前交互语音仍由 PC TTS 承担。
 
 ## 目录结构
 
