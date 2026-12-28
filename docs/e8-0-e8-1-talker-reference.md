@@ -53,7 +53,17 @@ CodecStream._step(codes[1,1,16]) → 1920 samples PCM
 
 ## E8.2 待查项
 
-初测流式 `CodecStream._step` 与整段 `codec(codes)` 的 `cos=0.987657`、`maxdiff=2.0`，已定位为**诊断脚本自身的反量化键错误**：`int8_scale` 字典键未先去掉 `codec.` 前缀，导致 62 个 INT8 权重全部跳过反量化，整段与流式均饱和到 ±1（RMS≈0.9996），该 cosine 只是未反量化状态下的巧合。E8.1 的 `dequant` 实现正确（重跑 8 帧 `peak=0.3477`、`rms=0.0813`）。修正后的对照脚本 `src/e82_codec_verify.py` 已就位，待 chunge 恢复后复验真实一致性。
+初测流式 `CodecStream._step` 与整段 `codec(codes)` 的 `cos=0.987657`、`maxdiff=2.0`，已定位为**诊断脚本自身的反量化键错误**：`int8_scale` 字典键未先去掉 `codec.` 前缀，导致 62 个 INT8 权重全部跳过反量化，整段与流式均饱和到 ±1（RMS≈0.9996），该 cosine 只是未反量化状态下的巧合。
+
+修正后（`src/e82_codec_verify.py`）在 64 帧 / 5.12 s 音频上复验通过：
+
+| 指标 | 流式 `CodecStream._step` | 整段 `codec(codes)` | 对照 |
+|---|---:|---:|---:|
+| PCM peak / RMS | 0.3965 / 0.0630 | 0.3945 / 0.0630 | 一致 |
+| 逐样本 cosine | — | — | **0.999791** |
+| max / RMS 绝对误差 | — | — | 0.034180 / 0.001295 |
+
+逐帧 cosine 从第 16 帧起稳定在 0.99969～0.99997，无累积漂移，符合发布包「一致到 bf16 舍入量级」的说明。**E8.2 Codec 流式精度验证通过**，下一步是 RVQ Codec 独立导出与板端移植。
 
 ## 下一步
 
