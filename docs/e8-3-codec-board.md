@@ -43,8 +43,12 @@ model-duplex.safetensors (codec.* 271 权重 + 62 int8_scale)
 - `src/e83_codec_probe.c` — 板端 C 探针；
 - 产物：`out/edgein_codec_clean.onnx`、`out/edgein_codec_fp16.rknn`、`out/e83_codes_i32.bin`。
 
+## W8A8 量化负面实验
+
+用 32 个重叠 codes 窗口校准导出 `edgein_codec_w8a8.rknn`（120.2 MB，输出 INT8 `scale=0.003090, zp=1`），板端 `469.59 ms/8 帧`（较 FP16 提速 1.32×，RTF≈0.73），但 **cos 仅 0.895455**（`rms_diff=0.038`），明显劣于 FP16 的 0.999945。输入 `int32 codes` 的 `qnt_type` 保持 scale=1.0 未被破坏，误差来自 W8A8 对解码器 SnakeBeta/转置卷积等敏感算子的量化损失。默认仍采用 FP16；后续需混合量化（仅量化大 Conv/Linear）才可能兼顾速度与精度。
+
 ## 下一步
 
-1. W8A8 量化 Codec 以降低 621 ms/8 帧耗时（目标 RTF < 0.5），需补 codes→PCM 校准集；
+1. 混合量化 Codec（保留敏感算子 FP16）以压低 621 ms/8 帧耗时；
 2. 接入流式 PCM 播放与分句缓冲；
 3. E8.4/E8.5：Talker 板端移植并接 E6 Thinker 隐藏态。

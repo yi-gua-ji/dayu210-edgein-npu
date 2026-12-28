@@ -32,18 +32,26 @@ int main(int argc,char**argv){
     size_t omem_sz=oa.size_with_stride?oa.size_with_stride:oe*osz;
     rknn_tensor_mem *imem=rknn_create_mem(ctx,imem_sz), *omem=rknn_create_mem(ctx,omem_sz);
     rknn_set_io_mem(ctx,imem,&ia); rknn_set_io_mem(ctx,omem,&oa);
+    printf("E83-ATTR in type=%d fmt=%d stride=%u qnt=%d fl=%d scale=%.6f zp=%d | out type=%d fmt=%d stride=%u qnt=%d fl=%d scale=%.6f zp=%d\n",
+           ia.type,ia.fmt,ia.size_with_stride,ia.qnt_type,ia.fl,ia.scale,ia.zp,
+           oa.type,oa.fmt,oa.size_with_stride,oa.qnt_type,oa.fl,oa.scale,oa.zp);
+    fflush(stdout);
     FILE *f=fopen(argv[2],"rb"); if(!f){printf("missing codes\n");return 1;}
     int32_t *codes=(int32_t*)malloc(ie*sizeof(int32_t));
     if(fread(codes,sizeof(int32_t),ie,f)!=ie){printf("short codes\n");return 1;}
     fclose(f);
     if(ia.type==RKNN_TENSOR_INT32 || isz==4) memcpy(imem->virt_addr,codes,ie*sizeof(int32_t));
-    else {printf("unexpected input type=%d\n",ia.type);return 1;}
+    else {printf("unexpected input type=%d (isz=%zu imem_sz=%zu)\n",ia.type,isz,imem_sz);return 1;}
     free(codes);
     double t0=now_ms();
     for(int k=0;k<3;k++) rknn_run(ctx,NULL);
     double dt=(now_ms()-t0)/3;
     float *out=(float*)malloc(oe*sizeof(float));
-    if(osz==2) for(size_t i=0;i<oe;i++) out[i]=half2f(((unsigned short*)omem->virt_addr)[i]);
+    if(oa.type==RKNN_TENSOR_INT8){
+        float sc=(oa.scale>0)?oa.scale:ldexpf(1.0f,-oa.fl); int zp=oa.zp;
+        signed char *p=(signed char*)omem->virt_addr;
+        for(size_t i=0;i<oe;i++) out[i]=(float)(p[i]-zp)*sc;
+    } else if(osz==2) for(size_t i=0;i<oe;i++) out[i]=half2f(((unsigned short*)omem->virt_addr)[i]);
     else memcpy(out,omem->virt_addr,oe*4);
     f=fopen(argv[3],"wb"); fwrite(out,sizeof(float),oe,f); fclose(f);
     printf("E83-PROBE in=%zu(t=%d fmt=%d stride=%u) out=%zu(t=%d fmt=%d stride=%u) median_ms=%.2f\n",

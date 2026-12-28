@@ -1,0 +1,252 @@
+// E8.4: board-side Talker single-frame inference.
+// M=1 FP16 RKNN projection subgraphs on NPU, Qwen3 attention / RoPE / RMSNorm / sampling on CPU.
+// Usage: e84_talker <e84_talker_dir> <feat6144.bin> <codes_out.bin>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "rknn_api.h"
+
+#define HID 1024
+#define QDIM 2048
+#define KVDIM 1024
+#define HD 128
+#define NQ 16
+#define NKV 8
+#define FFN 3072
+#define RFFN 1664
+#define NL 12
+#define MAXKV 1600
+#define MAXRK 128
+
+static float half2f(unsigned short h){
+    unsigned int s=(h&0x8000u)<<16,e=(h>>10)&0x1fu,m=h&0x3ffu,o;
+    if(e==0){if(!m)o=s;else{float x=ldexpf((float)m,-24);if(s)x=-x;return x;}}
+    else if(e==31)o=s|0x7f800000u|(m<<13);
+    else o=s|((e+112)<<23)|(m<<13);
+    float r;memcpy(&r,&o,4);return r;
+}
+static unsigned short f2half(float f){
+    unsigned int x;memcpy(&x,&f,4);
+    unsigned int s=(x>>16)&0x8000u,e=(x>>23)&0xffu,m=x&0x7fffffu;
+    if(e==255)return (unsigned short)(s|0x7c00u|(m?0x200u:0));
+    int ne=(int)e-127+15;
+    if(ne<=0)return (unsigned short)(s|(m>>(14-ne)));
+    if(ne>=31)return (unsigned short)(s|0x7c00u);
+    return (unsigned short)(s|((unsigned int)ne<<10)|(m>>13));
+}
+static float *load_f32(const char *dir, const char *name, size_t n){
+    char p[640]; snprintf(p,sizeof(p),"%s/%s.bin",dir,name);
+    FILE *f=fopen(p,"rb"); if(!f){printf("missing %s\n",p);return NULL;}
+    float *a=(float*)malloc(n*sizeof(float));
+    if(fread(a,sizeof(float),n,f)!=n){fclose(f);free(a);printf("short %s\n",p);return NULL;}
+    fclose(f); return a;
+}
+typedef struct { char name[128]; rknn_context ctx; rknn_tensor_mem *im,*om; int in_e,out_e; } RK;
+static RK g_rk[MAXRK]; static int g_nrk=0;
+static RK *rk_get(const char *dir, const char *name, int in_e, int out_e){
+    for(int i=0;i<g_nrk;i++) if(strcmp(g_rk[i].name,name)==0) return &g_rk[i];
+    if(g_nrk>=MAXRK){printf("too many rknn\n");return NULL;}
+    char p[640]; snprintf(p,sizeof(p),"%s/%s.rknn",dir,name);
+    RK *r=&g_rk[g_nrk++]; snprintf(r->name,sizeof(r->name),"%s",name);
+    r->in_e=in_e; r->out_e=out_e;
+    if(rknn_init(&r->ctx,p,0,0,NULL)<0 || rknn_set_core_mask(r->ctx,RKNN_NPU_CORE_0)<0){
+        printf("rknn_init FAIL %s\n",p);return NULL;
+    }
+    rknn_tensor_attr ia,oa; memset(&ia,0,sizeof(ia)); memset(&oa,0,sizeof(oa));
+    ia.index=0; oa.index=0;
+    rknn_query(r->ctx,RKNN_QUERY_INPUT_ATTR,&ia,sizeof(ia));
+    rknn_query(r->ctx,RKNN_QUERY_OUTPUT_ATTR,&oa,sizeof(oa));
+    size_t isz=ia.size_with_stride?ia.size_with_stride:in_e*2;
+    size_t osz=oa.size_with_stride?oa.size_with_stride:out_e*2;
+    r->im=rknn_create_mem(r->ctx,isz); r->om=rknn_create_mem(r->ctx,osz);
+    rknn_set_io_mem(r->ctx,r->im,&ia); rknn_set_io_mem(r->ctx,r->om,&oa);
+    return r;
+}
+static void rk_run(RK *r, const float *in, float *out){
+    unsigned short *ip=(unsigned short*)r->im->virt_addr;
+    for(int i=0;i<r->in_e;i++) ip[i]=f2half(in[i]);
+    rknn_run(r->ctx,NULL);
+    unsigned short *op=(unsigned short*)r->om->virt_addr;
+    for(int i=0;i<r->out_e;i++) out[i]=half2f(op[i]);
+}
+static void rmsnorm(const float *x, const float *w, float *o, int n){
+    float s=0; for(int i=0;i<n;i++) s+=x[i]*x[i];
+    s=1.0f/sqrtf(s/n+1e-6f);
+    for(int i=0;i<n;i++) o[i]=x[i]*s*w[i];
+}
+static void apply_rope(float *x, int nheads, int pos){
+    float cs[HD/2], sn[HD/2];
+    for(int i=0;i<HD/2;i++){
+        float a=(float)pos*powf(1e6f,-2.0f*i/(float)HD);
+        cs[i]=cosf(a); sn[i]=sinf(a);
+    }
+    for(int h=0;h<nheads;h++){
+        float *p=x+h*HD;
+        for(int i=0;i<HD/2;i++){
+            float a=p[i],b=p[i+HD/2];
+            p[i]=a*cs[i]-b*sn[i];
+            p[i+HD/2]=b*cs[i]+a*sn[i];
+        }
+    }
+}
+static float dotf(const float *a,const float *b,int n){float s=0;for(int i=0;i<n;i++)s+=a[i]*b[i];return s;}
+
+typedef struct { float *kc,*vc; int len; } Cache;
+
+// One token through one Qwen3 layer; KV cache appended causally.
+static void qwen_step(const char *dir, int layer, int rpred, Cache *C,
+                      float *x, int pos){
+    char tag[96], nm[128];
+    const char *pfx = rpred ? "T_residual_predictor_backbone_layers_" : "T_backbone_layers_";
+    const char *wpfx = rpred ? "w_residual_predictor_backbone_layers_" : "w_backbone_layers_";
+    const int ffn = rpred ? RFFN : FFN;
+    snprintf(nm,sizeof(nm),"%s%d_input_layernorm_weight",wpfx,layer);
+    float *wln=load_f32(dir,nm,HID);
+    snprintf(nm,sizeof(nm),"%s%d_post_attention_layernorm_weight",wpfx,layer);
+    float *wpl=load_f32(dir,nm,HID);
+    snprintf(nm,sizeof(nm),"%s%d_self_attn_q_norm_weight",wpfx,layer);
+    float *wq=load_f32(dir,nm,HD);
+    snprintf(nm,sizeof(nm),"%s%d_self_attn_k_norm_weight",wpfx,layer);
+    float *wk=load_f32(dir,nm,HD);
+    float xn[HID],q[QDIM],k[KVDIM],v[KVDIM],att[QDIM],o[HID],g[ffn],u[ffn],act[ffn],d[HID];
+    if(!rpred && layer==0 && pos==9 && getenv("E84_DBG")){
+        FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_X00.bin","wb");
+        if(df){fwrite(x,sizeof(float),HID,df);fclose(df);}
+    }
+    rmsnorm(x,wln,xn,HID);
+    snprintf(tag,sizeof(tag),"%s%d_self_attn_q_proj",pfx,layer); rk_run(rk_get(dir,tag,HID,QDIM),xn,q);
+    snprintf(tag,sizeof(tag),"%s%d_self_attn_k_proj",pfx,layer); rk_run(rk_get(dir,tag,HID,KVDIM),xn,k);
+    snprintf(tag,sizeof(tag),"%s%d_self_attn_v_proj",pfx,layer); rk_run(rk_get(dir,tag,HID,KVDIM),xn,v);
+    for(int h=0;h<NQ;h++) rmsnorm(q+h*HD,wq,q+h*HD,HD);
+    for(int h=0;h<NKV;h++) rmsnorm(k+h*HD,wk,k+h*HD,HD);
+    apply_rope(q,NQ,pos); apply_rope(k,NKV,pos);
+    if(!rpred && layer==0 && pos==9 && getenv("E84_DBG")){
+        const char *tags[4]={"QN","QK","KK","VV"};
+        const float *ptrs[4]={xn,q,k,v};
+        const int lens[4]={HID,QDIM,KVDIM,KVDIM};
+        for(int z=0;z<4;z++){
+            char pp[128]; snprintf(pp,sizeof(pp),"/data/local/tmp/rkllm-npu/e84_%s00.bin",tags[z]);
+            FILE *df=fopen(pp,"wb"); if(df){fwrite(ptrs[z],sizeof(float),lens[z],df);fclose(df);}
+        }
+    }
+    int t=C->len++;
+    memcpy(C->kc+(size_t)t*KVDIM,k,KVDIM*sizeof(float));
+    memcpy(C->vc+(size_t)t*KVDIM,v,KVDIM*sizeof(float));
+    int tot=t+1;
+    for(int h=0;h<NQ;h++){
+        const float *qh=q+h*HD; int kh=h/(NQ/NKV);
+        float sc[MAXKV],mx=-1e30f;
+        for(int s=0;s<tot;s++){
+            sc[s]=dotf(qh,C->kc+(size_t)s*KVDIM+kh*HD,HD)*(1.0f/sqrtf((float)HD));
+            if(sc[s]>mx)mx=sc[s];
+        }
+        float sum=0; for(int s=0;s<tot;s++){sc[s]=expf(sc[s]-mx);sum+=sc[s];}
+        if(!rpred && layer==0 && pos==9 && getenv("E84_DBG") && (h==0||h==2)){
+            char pp[128]; snprintf(pp,sizeof(pp),"/data/local/tmp/rkllm-npu/e84_SC%d.bin",h);
+            FILE *df=fopen(pp,"wb");
+            if(df){for(int s=0;s<tot;s++){float v=sc[s]/sum;fwrite(&v,sizeof(float),1,df);}fclose(df);}
+        }
+        float *oh=att+h*HD; memset(oh,0,HD*sizeof(float));
+        for(int s=0;s<tot;s++){
+            float p=sc[s]/sum; const float *vh=C->vc+(size_t)s*KVDIM+kh*HD;
+            for(int i=0;i<HD;i++) oh[i]+=p*vh[i];
+        }
+    }
+    if(!rpred && layer==0 && pos==9 && getenv("E84_DBG")){
+        FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_ATT00.bin","wb");
+        if(df){fwrite(att,sizeof(float),QDIM,df);fclose(df);}
+    }
+    snprintf(tag,sizeof(tag),"%s%d_self_attn_o_proj",pfx,layer); rk_run(rk_get(dir,tag,QDIM,HID),att,o);
+    if(!rpred && layer==0 && pos==9 && getenv("E84_DBG")){
+        FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_O00.bin","wb");
+        if(df){fwrite(o,sizeof(float),HID,df);fclose(df);}
+    }
+    for(int i=0;i<HID;i++) x[i]+=o[i];
+    if(!rpred && layer==0 && pos==9 && getenv("E84_DBG")){
+        FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_A00.bin","wb");
+        if(df){fwrite(x,sizeof(float),HID,df);fclose(df);}
+    }
+    rmsnorm(x,wpl,xn,HID);
+    snprintf(tag,sizeof(tag),"%s%d_mlp_gate_proj",pfx,layer); rk_run(rk_get(dir,tag,HID,ffn),xn,g);
+    snprintf(tag,sizeof(tag),"%s%d_mlp_up_proj",pfx,layer);   rk_run(rk_get(dir,tag,HID,ffn),xn,u);
+    for(int i=0;i<ffn;i++) act[i]=g[i]/(1.0f+expf(-g[i]))*u[i];
+    snprintf(tag,sizeof(tag),"%s%d_mlp_down_proj",pfx,layer); rk_run(rk_get(dir,tag,ffn,HID),act,d);
+    for(int i=0;i<HID;i++) x[i]+=d[i];
+    if(!rpred && pos==9 && getenv("E84_DBG")){
+        char p[128]; snprintf(p,sizeof(p),"/data/local/tmp/rkllm-npu/e84_L%02d.bin",layer);
+        FILE *df=fopen(p,"wb"); if(df){fwrite(x,sizeof(float),HID,df);fclose(df);}
+    }
+    free(wln);free(wpl);free(wq);free(wk);
+}
+static void forward_tokens(const char *dir, int rpred, Cache *Cs, const float *in, int ntok, int pos0, float *last){
+    for(int t=0;t<ntok;t++){
+        memcpy(last,in+(size_t)t*HID,HID*sizeof(float));
+        for(int l=0;l<(rpred?2:NL);l++) qwen_step(dir,l,rpred,&Cs[l],last,pos0+t);
+    }
+}
+
+int main(int argc,char**argv){
+    if(argc<4){printf("usage: %s <e84_talker_dir> <feat6144.bin> <codes_out.bin>\n",argv[0]);return 1;}
+    const char *dir=argv[1];
+    FILE *f=fopen(argv[2],"rb"); if(!f){printf("missing feat\n");return 1;}
+    float feat[6144]; if(fread(feat,sizeof(float),6144,f)!=6144){printf("short feat\n");return 1;}
+    fclose(f);
+    float *prefix=load_f32(dir,"w_prefix",9*HID);
+    float *cbos=load_f32(dir,"w_codec_bos",HID);
+    float *emb[16]; char nm[128];
+    for(int i=0;i<16;i++){snprintf(nm,sizeof(nm),"w_codec_history_embeddings_%d_weight",i);emb[i]=load_f32(dir,nm,2048*HID);}
+    RK *rtext=rk_get(dir,"T_text_embedding_proj",6144,HID);
+    RK *rq0=rk_get(dir,"T_q0_head",HID,2048);
+    RK *reos=rk_get(dir,"T_codec_eos_head",HID,1);
+    Cache C[NL], RC[2]; memset(C,0,sizeof(C)); memset(RC,0,sizeof(RC));
+    for(int l=0;l<NL;l++){
+        C[l].kc=(float*)calloc((size_t)MAXKV*KVDIM,sizeof(float));
+        C[l].vc=(float*)calloc((size_t)MAXKV*KVDIM,sizeof(float));
+    }
+    for(int l=0;l<2;l++){
+        RC[l].kc=(float*)calloc((size_t)16*KVDIM,sizeof(float));
+        RC[l].vc=(float*)calloc((size_t)16*KVDIM,sizeof(float));
+    }
+    float text[HID], inp[10*HID], h[HID], ql[2048], el[1];
+    rk_run(rtext,feat,text);
+    if(getenv("E84_DBG")){
+        FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_text.bin","wb");
+        if(df){fwrite(text,sizeof(float),HID,df);fclose(df);}
+    }
+    memcpy(inp,prefix,9*HID*sizeof(float));
+    for(int i=0;i<HID;i++) inp[9*HID+i]=cbos[i]+text[i];
+    forward_tokens(dir,0,C,inp,10,0,h);
+    if(getenv("E84_DBG")){
+        FILE *df=fopen("/data/local/tmp/rkllm-npu/e84_hidden.bin","wb");
+        if(df){fwrite(h,sizeof(float),HID,df);fclose(df);}
+    }
+    rk_run(rq0,h,ql); rk_run(reos,h,el);
+    int q0=0; for(int i=1;i<2048;i++) if(ql[i]>ql[q0])q0=i;
+    printf("E84 FRAME0 q0=%d eos=%.4f hidden_norm=%.4f\n",q0,el[0],sqrtf(dotf(h,h,HID)));fflush(stdout);
+
+    int codes[16]; codes[0]=q0;
+    float r_in[2*HID], last[HID], sum[HID];
+    memcpy(r_in,h,HID*sizeof(float));
+    memcpy(r_in+HID,emb[0]+(size_t)q0*HID,HID*sizeof(float));
+    forward_tokens(dir,1,RC,r_in,2,0,last);
+    const int gs[5]={1,2,4,7,11}, ge[5]={2,4,7,11,16};
+    for(int k=0;k<5;k++){
+        memset(sum,0,HID*sizeof(float));
+        for(int c=gs[k];c<ge[k];c++){
+            char nn[96]; snprintf(nn,sizeof(nn),"T_residual_predictor_heads_%d",c-1);
+            RK *rh=rk_get(dir,nn,HID,2048);
+            float lg[2048]; rk_run(rh,last,lg);
+            int best=0; for(int i=1;i<2048;i++) if(lg[i]>lg[best])best=i;
+            codes[c]=best;
+            float *e=emb[c]+(size_t)best*HID;
+            for(int i=0;i<HID;i++) sum[i]+=e[i];
+        }
+        if(k<4){
+            forward_tokens(dir,1,RC,sum,1,2+k,last);
+        }
+    }
+    FILE *fo=fopen(argv[3],"wb"); fwrite(codes,sizeof(int),16,fo); fclose(fo);
+    printf("E84 CODES"); for(int i=0;i<16;i++) printf(" %d",codes[i]); printf("\n");
+    return 0;
+}
