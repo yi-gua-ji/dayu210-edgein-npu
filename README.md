@@ -27,8 +27,13 @@
 | 板端 8 层声学特征 vs 官方 | cosine 0.9348（W8A8 量化） |
 | 原生语音 Talker（8 帧后续边际） | FP16 融合 600.6 ms；mix3 混合 W8A8 453.5 ms（单轮含首帧约 688 ms，prefix 缓存后 504 ms） |
 | 原生语音端到端（8 帧 / 0.64 s） | 三核分工 601.3 ms，**RTF 0.939**（首帧音频 161 ms） |
+| 视觉塔编码（vision_256.rknn，独立 RKNN） | 761.10 ms/帧（64 visual tokens） |
 
-数据口径与对照实验见 `docs/`，交互式讲解见 `docs/optimization-roadmap.html` 和 `docs/npu-utilization-explainer.html`。
+数据口径与对照实验见 `docs/`，交互式讲解见 `docs/optimization-roadmap.html` 和 `docs/npu-utilization-explainer.html`。换电脑后如何继续全部实验与演示，见 [docs/RECOVERY.md](docs/RECOVERY.md)。
+
+## 演示视频
+
+`out/` 下提供四段 36 s / 720p 演示成片（含中文配音与板端实测 PCM 波形）：语音全双工 `edgein_duplex_demo_voiced.mp4`、仿真视觉全双工 `edgein_duplex_vision_demo.mp4`、Apple iPhone Duo 官方宣传片画面版 `edgein_iphone_duo_duplex_demo.mp4`。生成脚本见 `src/e812_*`、`src/e813_*`、`src/e814_*`；配音支持放真人录音覆盖，宣传片素材的重建命令见 `docs/RECOVERY.md`。
 
 ## 系统架构
 
@@ -73,8 +78,10 @@ python src/e76_pc_duplex.py --tts        # 麦克风 → 决策 → 语音朗读
 ## 文档导航
 
 **入门与可视化**
+- `docs/RECOVERY.md` — 换机续做指南（三端环境、模型资产、重建命令、关键坑）
 - `docs/optimization-roadmap.html` — 优化路径交互图
 - `docs/npu-utilization-explainer.html` — NPU 利用率与提速路径讲解
+- `docs/runtime-cost-breakdown.html` — 正常使用各阶段实测开销交互演示
 
 **引擎设计**
 - `docs/e4b-full-model.md` — 24 层完整 Runtime
@@ -100,6 +107,8 @@ python src/e76_pc_duplex.py --tts        # 麦克风 → 决策 → 语音朗读
 - `docs/e8-9-streaming-and-pruning.md` — 流式逐帧解码与轻量 Vocoder 可行性
 - `docs/e8-10-multicore-pipeline.md` — NPU 多核分工并行实现与实测
 - `docs/e8-11-rtf-below-one.md` — RTF 降到 1 以下：prefix KV 缓存与三核帧级并行
+- `docs/e8-12-demo-video.md`、`docs/e8-13-vision-duplex-demo.md`、`docs/e8-14-iphone-duo-demo.md` — 语音/视觉/宣传片版全双工演示视频
+- `docs/e8-10-rknpu-freq-and-sw-mitigation.md` — NPU 降频排查与软件纠错可行性
 
 **正确性与驱动问题**
 - `docs/e7-e70-e71-handoff.md` — Prefill/Decode 状态衔接与长序列漂移
