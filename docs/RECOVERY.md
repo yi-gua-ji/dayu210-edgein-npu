@@ -109,6 +109,7 @@ cd ~/edgein && python3 src/e814_iphone_duo_demo_video.py && python3 src/e814_iph
 ## 5. 继续开发入口与已知坑
 
 - **当前主线**：原生语音已达 RTF 0.939（<1），下一步是把视觉塔（761 ms/帧，当前仍是独立 RKNN + RKLLM 看屏问答链路）接入 E6/E7 隐藏态与常驻服务，并做视觉/声学/语音的 NPU 错峰调度；另可做真实连续语音语义打断验收、正常 prompt 文本生成质量验收、INT4 Decode 加速。
+- **每次重启后必须移除 `/dev/rknpu` 符号链接**（`sh /data/local/tmp/rkllm-npu/e91_fix_rknpu.sh`，详见 `docs/e9-2-real-vision-loop.md`）：当前内核用 `CONFIG_ROCKCHIP_RKNPU_DRM_GEM`，没有 `/dev/rknpu` 字符设备；`init.rknpu.sh` 建的符号链接会让 `librknnrt.so` 走字符设备 ioctl `0xc0087200` 并全部 `ENOTTY`（`target 0xffffffff`）。删链接后自动走 DRM 路径，视觉塔 761.22 ms/帧。
 - **RKNPU 0.9.8 静默数值损坏**：单核 `CORE_0` 仍约 0.1% 单字节大误差；降频 300/500/1000 MHz、三组 IO、三核心、三版 `librknnrt.so`（2.3.0/2.3.2/2.5.0）均复现，指向内核驱动/固件。用户接受该误差，性能优先。提交材料见 `docs/rockchip-issue-draft.md` 与 `artifacts/rk_repeat_L00_mlp_up_w8a8.rknn`。
 - **多核分工约束**：同一 RKNN 上下文设 `CORE_0_1_2` 会 `failed to submit`；正确做法是每个上下文独占一核 + pthread 并行（Talker `CORE_0` ∥ 两路 Codec `CORE_1/CORE_2`）。同核多上下文并发会死锁，长运行偶发驱动挂起需进程级看门狗。
 - **计时口径**：`E84_PROF` 数千次短区间计时叠加 RKNN 异步提交会高估耗时，稳态一律用无 profiling 的 8/16 帧墙钟差分；首帧 prefix 额外约 234 ms 不能计入边际成本。
