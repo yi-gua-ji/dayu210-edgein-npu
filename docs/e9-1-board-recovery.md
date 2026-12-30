@@ -45,6 +45,24 @@ E RKNN: Meet unsupported target type: 0xffffffff
 
 需要确认：借出期间是否刷机、重编或替换过内核/vendor 镜像？是否有当时可工作的内核或完整系统备份？若无法恢复原驱动，则需按当前驱动的 ioctl 接口匹配对应版本的 `librknnrt.so`（或重建内核 RKNPU 驱动）。
 
+## 借出期间变更取证（2026-12-30）
+
+| 检查项 | 结果 | 判断 |
+|---|---|---|
+| `/proc/version` | `6.6.101 (ycg@server) #1 SMP Tue Nov 24 07:20:24 UTC 2026` | 与借出前一致，内核镜像未换 |
+| `/etc/init.cfg` | `2026-11-24 09:47:43` | 未改动 |
+| `/system/etc/ueventd.config` | `2026-12-10 20:12:23` | 未改动 |
+| `/vendor/etc/init.rknpu.sh` | `2026-12-10 20:16:15`（内容仍为 `ln -sfn /dev/dri/renderD129 /dev/rknpu` + `chmod 666` + `setenforce 0`） | 未改动 |
+| `/sys/kernel/debug/rknpu/version` | `RKNPU driver: v0.9.8` | 与借出前一致 |
+| `/proc/device-tree/compatible` | `rockchip,rk3588-toybrick-x10-linux`、`rockchip,rk3588` | 未改动 |
+| `/vendor /system /etc` 近 10 天 mtime | 全为镜像构建时间戳（WiFi/蓝牙/系统 app/profile），无 12-28 之后的新写入 | 系统分区无刷机痕迹 |
+| `/data/local/tmp` | 完全清空，仅剩 `debugserver` | **确定变化** |
+| 启动时间 | 10:20:56 重建 `/dev/dri/*`、`/dev/dma_heap/*`、`/dev/rknpu` | **板子重启** |
+
+补充排除：`librknnrt.so` 1.5.2（OHOS 版 `efe7de…`）、2.3.0、2.3.2、2.5.0 四版全部 ENOTTY；`/dev/rknpu` 分别指向 `renderD129`、`card1`、`renderD128` 时 ioctl `0xc0087200` 均返回 `ENOTTY`。`/sys/class/drm/renderD129/device/power/runtime_status` 为 `suspended`，NPU 电源域从未激活。
+
+即：系统镜像层面的时间戳和版本与借出前一致，唯一确定的文件变化是 `/data/local/tmp` 清空 + 重启；但内核 DRM ioctl 行为与借出前不同，说明存在尚未捕获的底层变化（启动时的驱动 probe 状态、供电/外设或借用人做过的其他操作），需结合借出期间的实际操作确认。
+
 ## 诊断工具
 
 - `src/e91_rknn_diag.c`：`rknn_init` 最小探针，`DIAG_BUFFER=1` 可切 buffer 模式。
