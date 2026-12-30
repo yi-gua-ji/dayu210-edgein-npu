@@ -1094,9 +1094,9 @@ int e4b_init(const char *dir, int core0){
     g_dir = dir; g_core0 = core0; g_mode = 1;
     float inv_freq[ROT/2];
     for(int i=0;i<ROT/2;i++) inv_freq[i]=1.0f/powf(1e7f,(float)(2*i)/(float)ROT);
-    E10cos_t=(float*)malloc(E10M*ROT*sizeof(float));
-    E10sin_t=(float*)malloc(E10M*ROT*sizeof(float));
-    for(int t=0;t<E10M;t++) for(int i=0;i<ROT;i++){
+    E10cos_t=(float*)malloc(MAXSEQ*ROT*sizeof(float));
+    E10sin_t=(float*)malloc(MAXSEQ*ROT*sizeof(float));
+    for(int t=0;t<MAXSEQ;t++) for(int i=0;i<ROT;i++){
         float f=(float)t*inv_freq[i%(ROT/2)];
         E10cos_t[t*ROT+i]=cosf(f); E10sin_t[t*ROT+i]=sinf(f);
     }
