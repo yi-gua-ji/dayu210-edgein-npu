@@ -319,6 +319,7 @@ static void *codec_frame_thread(void *p){
     return NULL;
 }
 
+#ifndef E10_NO_MAIN
 int main(int argc,char**argv){
     if(argc<4){printf("usage: %s <e84_talker_dir> <feat6144.bin> <codes_out.bin>\n",argv[0]);return 1;}
     g_prof_on = getenv("E84_PROF")!=NULL;
@@ -559,3 +560,147 @@ int main(int argc,char**argv){
     }
     return 0;
 }
+#endif /* E10_NO_MAIN */
+
+/* ============================================================================
+ * E10 library API: persistent Talker + Codec streaming (one frame per call).
+ * Built with -DE10_LIB -DE10_NO_MAIN, linked into e10_resident.
+ * ============================================================================ */
+#ifdef E10_LIB
+typedef struct {
+    char dir[640];
+    float *wnorm, *wrnorm, *prefix, *cbos;
+    float *emb[16];
+    RK *rtext, *rq0, *reos, *rheads;
+    Cache C[NL], RC[2];
+    float *pkc[NL], *pvc[NL];
+    int fr, has_codec;
+    CodecN cd;
+    int prev[16];
+    float text[HID], inp[10*HID], h[HID], ql[2048], el[1];
+    float r_in[2*HID], last[HID], sum[HID], frame_in[HID], lg[15*2048];
+} TalkerSt;
+static TalkerSt TK84;
+static const int E84_GS[5]={1,2,4,7,11}, E84_GE[5]={2,4,7,11,16};
+
+int e84_init(const char *dir, const char *codec_path, int core_talker,
+             int core_codec, int codec_frames){
+    memset(&TK84,0,sizeof(TK84));
+    snprintf(TK84.dir,sizeof(TK84.dir),"%s",dir);
+    g_core=core_talker; g_codec_core=core_codec;
+    load_norms(dir);
+    TK84.wnorm=load_f32(dir,"w_backbone_norm_weight",HID);
+    TK84.wrnorm=load_f32(dir,"w_residual_predictor_backbone_norm_weight",HID);
+    TK84.prefix=load_f32(dir,"w_prefix",9*HID);
+    TK84.cbos=load_f32(dir,"w_codec_bos",HID);
+    char nm[128];
+    for(int i=0;i<16;i++){
+        snprintf(nm,sizeof(nm),"w_codec_history_embeddings_%d_weight",i);
+        TK84.emb[i]=load_f32(dir,nm,2048*HID);
+    }
+    TK84.rtext=rk_get(dir,"T_text_embedding_proj",6144,HID);
+    TK84.rq0=rk_get(dir,"T_q0_head",HID,2048);
+    TK84.reos=rk_get(dir,"T_codec_eos_head",HID,1);
+    TK84.rheads=rk_get(dir,"F_res_heads",HID,15*2048);
+    qkv_buf=(float*)malloc(QKV*sizeof(float));
+    gu_buf=(float*)malloc(2*FFN*sizeof(float));
+    lg_buf=(float*)malloc(15*2048*sizeof(float));
+    for(int l=0;l<NL;l++){
+        TK84.C[l].kc=(float*)calloc((size_t)MAXKV*KVDIM,sizeof(float));
+        TK84.C[l].vc=(float*)calloc((size_t)MAXKV*KVDIM,sizeof(float));
+    }
+    for(int l=0;l<2;l++){
+        TK84.RC[l].kc=(float*)calloc((size_t)16*KVDIM,sizeof(float));
+        TK84.RC[l].vc=(float*)calloc((size_t)16*KVDIM,sizeof(float));
+    }
+    /* preload all 177 subgraphs at startup (no lazy init during conversation) */
+    for(int r=0;r<2;r++){
+        const char *pfx = r ? "T_residual_predictor_backbone_layers_" : "T_backbone_layers_";
+        const char *fpfx = r ? "F_rp_L" : "F_backbone_L";
+        for(int l=0;l<(r?2:NL);l++){
+            char tag[96]; int ffn = r ? RFFN : FFN;
+            snprintf(tag,sizeof(tag),"%s%02d_qkv",fpfx,l); rk_get(dir,tag,HID,QKV);
+            snprintf(tag,sizeof(tag),"%s%02d_gate_up",fpfx,l); rk_get(dir,tag,HID,2*ffn);
+            snprintf(tag,sizeof(tag),"%s%d_self_attn_o_proj",pfx,l); rk_get(dir,tag,QDIM,HID);
+            snprintf(tag,sizeof(tag),"%s%d_mlp_down_proj",pfx,l); rk_get(dir,tag,ffn,HID);
+        }
+    }
+    for(int l=0;l<NL;l++) TK84.C[l].len=0;
+    forward_tokens(dir,0,TK84.C,TK84.prefix,9,0,TK84.h);
+    for(int l=0;l<NL;l++){
+        TK84.pkc[l]=(float*)malloc(9*KVDIM*sizeof(float));
+        TK84.pvc[l]=(float*)malloc(9*KVDIM*sizeof(float));
+        memcpy(TK84.pkc[l],TK84.C[l].kc,9*KVDIM*sizeof(float));
+        memcpy(TK84.pvc[l],TK84.C[l].vc,9*KVDIM*sizeof(float));
+    }
+    if(codec_path){
+        if(codecn_init(&TK84.cd,codec_path,codec_frames,core_codec)!=0){
+            printf("E84_INIT codec FAIL %s\n",codec_path); return 1;
+        }
+        TK84.has_codec=1;
+    }
+    TK84.fr=0;
+    printf("E84 TALKER READY core=%d codec_core=%d codec=%d\n",g_core,core_codec,TK84.has_codec);
+    fflush(stdout);
+    return 0;
+}
+
+void e84_reset(void){
+    TK84.fr=0; memset(TK84.prev,0,sizeof(TK84.prev));
+    for(int l=0;l<NL;l++){
+        memcpy(TK84.C[l].kc,TK84.pkc[l],9*KVDIM*sizeof(float));
+        memcpy(TK84.C[l].vc,TK84.pvc[l],9*KVDIM*sizeof(float));
+        TK84.C[l].len=9;
+    }
+    for(int l=0;l<2;l++) TK84.RC[l].len=0;
+}
+
+/* Push one 6144-dim E6 feat -> produce 16 RVQ codes and (if enabled) 1920 PCM samples.
+ * pcm_out: optional float[1920] buffer for 1-frame codec. */
+double e84_frame(const float *feat6144, int *codes, float *pcm_out){
+    double t0=now_ms();
+    const char *dir=TK84.dir;
+    if(TK84.fr==0){
+        g_cat=0; rk_run(TK84.rtext,feat6144,TK84.text);
+        e84_reset();
+        for(int i=0;i<HID;i++) TK84.inp[i]=TK84.cbos[i]+TK84.text[i];
+        forward_tokens(dir,0,TK84.C,TK84.inp,1,9,TK84.h);
+    }else{
+        memset(TK84.frame_in,0,HID*sizeof(float));
+        for(int c=0;c<16;c++){
+            const float *e=TK84.emb[c]+(size_t)TK84.prev[c]*HID;
+            for(int i=0;i<HID;i++) TK84.frame_in[i]+=e[i];
+        }
+        for(int i=0;i<HID;i++) TK84.frame_in[i]+=TK84.text[i];
+        forward_tokens(dir,0,TK84.C,TK84.frame_in,1,9+TK84.fr,TK84.h);
+    }
+    rmsnorm(TK84.h,TK84.wnorm,TK84.h,HID);
+    g_cat=0; rk_run(TK84.rq0,TK84.h,TK84.ql); rk_run(TK84.reos,TK84.h,TK84.el);
+    int q0=0; for(int i=1;i<2048;i++) if(TK84.ql[i]>TK84.ql[q0])q0=i;
+    codes[0]=q0;
+    for(int l=0;l<2;l++) TK84.RC[l].len=0;
+    memcpy(TK84.r_in,TK84.h,HID*sizeof(float));
+    memcpy(TK84.r_in+HID,TK84.emb[0]+(size_t)q0*HID,HID*sizeof(float));
+    forward_tokens(dir,1,TK84.RC,TK84.r_in,2,0,TK84.last);
+    rmsnorm(TK84.last,TK84.wrnorm,TK84.last,HID);
+    g_cat=5; rk_run(TK84.rheads,TK84.last,TK84.lg);
+    for(int k=0;k<5;k++){
+        memset(TK84.sum,0,HID*sizeof(float));
+        for(int c=E84_GS[k];c<E84_GE[k];c++){
+            const float *lg=TK84.lg+(size_t)(c-1)*2048;
+            int best=0; for(int i=1;i<2048;i++) if(lg[i]>lg[best])best=i;
+            codes[c]=best;
+            const float *e=TK84.emb[c]+(size_t)best*HID;
+            for(int i=0;i<HID;i++) TK84.sum[i]+=e[i];
+        }
+        if(k<4){
+            forward_tokens(dir,1,TK84.RC,TK84.sum,1,2+k,TK84.last);
+            rmsnorm(TK84.last,TK84.wrnorm,TK84.last,HID);
+        }
+    }
+    memcpy(TK84.prev,codes,16*sizeof(int));
+    if(TK84.has_codec && pcm_out) codecn_run(&TK84.cd,codes,pcm_out);
+    TK84.fr++;
+    return now_ms()-t0;
+}
+#endif /* E10_LIB */

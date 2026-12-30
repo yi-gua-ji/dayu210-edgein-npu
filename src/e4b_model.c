@@ -837,6 +837,7 @@ static void *dual_worker(void *p) {
 }
 
 #ifndef E4B_NO_MAIN
+#ifndef E10_NO_MAIN
 int main(int argc, char **argv) {
     // RK3588 = 4x A76 + 4x A55; default to 4 big cores unless overridden.
     if (!getenv("OMP_NUM_THREADS")) omp_set_num_threads(4);
@@ -1071,3 +1072,111 @@ int main(int argc, char **argv) {
     return 0;
 }
 #endif // E4B_NO_MAIN
+
+/* ============================================================================
+ * E10 library API: batched M=64 prefill for Thinker, state saved in E7.1 format
+ * for handoff to M=1 decode (e5_load_state).
+ * ============================================================================ */
+#ifdef E10_LIB
+#define E10M 64
+static Layer E10L[NL];
+static Session E10S;
+static float *E10cos_t, *E10sin_t, *E10w_final;
+static float *E10h, *E10x1, *E10h2, *E10act, *E10ao, *E10ao_g, *E10x_buf, *E10x_alt;
+static int E10_ready = 0, E10_pos = 0;
+
+int e4b_init(const char *dir, int core0){
+    g_dir = dir; g_core0 = core0; g_mode = 1;
+    float inv_freq[ROT/2];
+    for(int i=0;i<ROT/2;i++) inv_freq[i]=1.0f/powf(1e7f,(float)(2*i)/(float)ROT);
+    E10cos_t=(float*)malloc(E10M*ROT*sizeof(float));
+    E10sin_t=(float*)malloc(E10M*ROT*sizeof(float));
+    for(int t=0;t<E10M;t++) for(int i=0;i<ROT;i++){
+        float f=(float)t*inv_freq[i%(ROT/2)];
+        E10cos_t[t*ROT+i]=cosf(f); E10sin_t[t*ROT+i]=sinf(f);
+    }
+    size_t lin_qkv[4]={(size_t)E10M*16,(size_t)E10M*16,(size_t)E10M*QKV,(size_t)E10M*HID};
+    size_t full_qkv[3]={(size_t)E10M*QDIM,(size_t)E10M*KVDIM,(size_t)E10M*KVDIM};
+    size_t mu_out[2]={(size_t)E10M*FFN,(size_t)E10M*FFN};
+    size_t o_out[1]={(size_t)E10M*HID};
+    for(int i=0;i<NL;i++){
+        char tag[32],n[64]; snprintf(tag,sizeof(tag),"L%02d_",i);
+        memset(&E10L[i],0,sizeof(E10L[i]));
+        E10L[i].full=(i%4==3);
+        snprintf(n,sizeof(n),"%sw_in_ln",tag); E10L[i].w_in=load_f32(dir,n,HID);
+        snprintf(n,sizeof(n),"%sw_post_ln",tag); E10L[i].w_post=load_f32(dir,n,HID);
+        if(E10L[i].full){
+            snprintf(n,sizeof(n),"%sw_q_norm",tag); E10L[i].w_qnorm=load_f32(dir,n,HD);
+            snprintf(n,sizeof(n),"%sw_k_norm",tag); E10L[i].w_knorm=load_f32(dir,n,HD);
+        }else{
+            snprintf(n,sizeof(n),"%sw_gdn_norm",tag); E10L[i].w_gdn_norm=load_f32(dir,n,D);
+            snprintf(n,sizeof(n),"%sw_A_log",tag); E10L[i].w_Alog=load_f32(dir,n,H);
+            snprintf(n,sizeof(n),"%sw_dt_bias",tag); E10L[i].w_dtb=load_f32(dir,n,H);
+            snprintf(n,sizeof(n),"%sw_conv1d",tag); E10L[i].w_conv=load_f32(dir,n,QKV*4);
+        }
+        snprintf(n,sizeof(n),"%sqkv",tag);
+        if(rk_load(&E10L[i].qkv,RKNN(n),E10M*HID,E10L[i].full?full_qkv:lin_qkv,E10L[i].full?3:4))return 1;
+        snprintf(n,sizeof(n),"%so",tag);
+        if(rk_load(&E10L[i].o,RKNN(n),E10M*HID,o_out,1))return 1;
+        snprintf(n,sizeof(n),"%smlp_up",tag);
+        if(rk_load(&E10L[i].mu,RKNN(n),E10M*HID,mu_out,2))return 1;
+        snprintf(n,sizeof(n),"%smlp_down",tag);
+        if(rk_load(&E10L[i].md,RKNN(n),E10M*FFN,o_out,1))return 1;
+    }
+    E10w_final=load_f32(dir,"w_final_norm",HID);
+    session_init(&E10S);
+    E10h=(float*)malloc(E10M*HID*sizeof(float)); E10x1=(float*)malloc(E10M*HID*sizeof(float));
+    E10h2=(float*)malloc(E10M*HID*sizeof(float)); E10act=(float*)malloc(E10M*FFN*sizeof(float));
+    E10ao=(float*)malloc(E10M*HID*sizeof(float)); E10ao_g=(float*)malloc(E10M*HID*sizeof(float));
+    E10x_buf=(float*)malloc(E10M*HID*sizeof(float)); E10x_alt=(float*)malloc(E10M*HID*sizeof(float));
+    E10_ready=1;
+    printf("E10 PREFILL READY M=%d core0=%d\n",E10M,core0); fflush(stdout);
+    return 0;
+}
+
+/* Run ntok tokens in M=64 chunks; x_in has ntok*HID floats.
+ * Returns ms; state stays in E10S for e4b_save_state(). */
+double e4b_prefill(const float *x_in, int ntok){
+    double t0=now_ms();
+    session_reset(&E10S);
+    E10_pos=0;
+    for(int off=0;off<ntok;off+=E10M){
+        int m = (ntok-off < E10M) ? (ntok-off) : E10M;
+        float pad[E10M*HID]; memset(pad,0,sizeof(pad));
+        memcpy(pad,x_in+(size_t)off*HID,(size_t)m*HID*sizeof(float));
+        forward_chunk(E10L,&E10S,pad,E10h,E10x1,E10h2,E10act,E10ao,E10ao_g,
+                      E10x_buf,E10x_alt,E10w_final,E10cos_t,E10sin_t,off,E10M,0,0,
+                      NULL,NULL,NULL);
+    }
+    E10_pos=ntok;
+    return now_ms()-t0;
+}
+
+/* Save state in E7.1 format matching e5_load_state(). */
+int e4b_save_state(const char *sd){
+    char p[640],n[64];
+    snprintf(p,sizeof(p),"%s/state_pos.bin",sd);
+    FILE *fp=fopen(p,"wb"); if(!fp)return 1;
+    int32_t v=E10_pos; fwrite(&v,sizeof(v),1,fp); fclose(fp);
+    for(int i=0;i<NL;i++){
+        snprintf(n,sizeof(n),"L%02d",i);
+        if(E10L[i].full){
+            char k[96],vv[96],l[96];
+            snprintf(k,sizeof(k),"k_cache_%s",n);
+            snprintf(vv,sizeof(vv),"v_cache_%s",n);
+            snprintf(l,sizeof(l),"kv_len_%s",n);
+            dump_f32(sd,k,E10S.k_cache[i],(size_t)E10S.kv_len[i]*HKV*HD);
+            dump_f32(sd,vv,E10S.v_cache[i],(size_t)E10S.kv_len[i]*HKV*HD);
+            snprintf(p,sizeof(p),"%s/%s.bin",sd,l);
+            fp=fopen(p,"wb"); if(fp){fwrite(&E10S.kv_len[i],sizeof(int32_t),1,fp);fclose(fp);}
+        }else{
+            char g[96],c[96];
+            snprintf(g,sizeof(g),"gdn_state_%s",n);
+            snprintf(c,sizeof(c),"conv_hist_%s",n);
+            dump_f32(sd,g,E10S.gdn_state[i],H*D*D);
+            dump_f32(sd,c,E10S.conv_hist[i],3*QKV);
+        }
+    }
+    return 0;
+}
+#endif /* E10_LIB */

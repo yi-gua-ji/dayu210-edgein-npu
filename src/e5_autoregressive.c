@@ -299,6 +299,7 @@ static void full_step(const float *qp,const float *kp,const float *vp,
     }
 }
 
+#ifndef E10_NO_MAIN
 int main(int argc,char **argv){
     if(argc<2){printf("usage: %s <dir> [num_tokens] [core0:0|1] [start_token]\n",argv[0]);return 1;}
     const char *dir=argv[1];
@@ -576,3 +577,190 @@ int main(int argc,char **argv){
     if(ef) fclose(ef);
     return 0;
 }
+#endif /* E10_NO_MAIN */
+
+/* ============================================================================
+ * E10 library API: persistent Thinker state, step-by-step streaming generation.
+ * Built with -DE10_LIB -DE10_NO_MAIN and linked into e10_resident.
+ * ============================================================================ */
+#ifdef E10_LIB
+typedef struct {
+    Layer L[NL];
+    float *gdn_state[NL], *conv_hist[NL], *kcache[6], *vcache[6];
+    RK lm[LMS];
+    float w_final[HID], inv_freq[ROT/2];
+    unsigned short *embed;
+    float *x, *h, *x1, *h2, *act, *ao;
+    int pos, has_lm;
+} ThinkerSt;
+static ThinkerSt TK;
+
+int e5_init(const char *dir, int use_core012){
+    memset(&TK,0,sizeof(TK));
+    core0 = use_core012 ? 0 : 1;
+    char p[640], n[64];
+    for(int i=0;i<NL;i++){
+        snprintf(n,sizeof(n),"L%02d_",i);
+        TK.L[i].full=(i%4==3);
+        snprintf(n,sizeof(n),"L%02d_w_in_ln",i);  TK.L[i].w_in=load_f32(dir,n,HID);
+        snprintf(n,sizeof(n),"L%02d_w_post_ln",i); TK.L[i].w_post=load_f32(dir,n,HID);
+        if(TK.L[i].full){
+            snprintf(n,sizeof(n),"L%02d_w_q_norm",i); TK.L[i].w_qnorm=load_f32(dir,n,HD);
+            snprintf(n,sizeof(n),"L%02d_w_k_norm",i); TK.L[i].w_knorm=load_f32(dir,n,HD);
+            TK.kcache[i/4]=(float*)calloc((size_t)MAXSEQ*HKV*HD,sizeof(float));
+            TK.vcache[i/4]=(float*)calloc((size_t)MAXSEQ*HKV*HD,sizeof(float));
+        }else{
+            snprintf(n,sizeof(n),"L%02d_w_gdn_norm",i); TK.L[i].w_gdn_norm=load_f32(dir,n,D);
+            snprintf(n,sizeof(n),"L%02d_w_A_log",i);    TK.L[i].w_Alog=load_f32(dir,n,H);
+            snprintf(n,sizeof(n),"L%02d_w_dt_bias",i);  TK.L[i].w_dtb=load_f32(dir,n,H);
+            snprintf(n,sizeof(n),"L%02d_w_conv1d",i);   TK.L[i].w_conv=load_f32(dir,n,QKV*4);
+            TK.gdn_state[i]=(float*)calloc((size_t)H*D*D,sizeof(float));
+            TK.conv_hist[i]=(float*)calloc(3*QKV,sizeof(float));
+        }
+        snprintf(n,sizeof(n),"L%02d_qkv",i);
+        snprintf(p,sizeof(p),"%s/%s_w8a8.rknn",dir,n); if(rk_load(&TK.L[i].qkv,p))return 1;
+        snprintf(n,sizeof(n),"L%02d_o",i);
+        snprintf(p,sizeof(p),"%s/%s_w8a8.rknn",dir,n); if(rk_load(&TK.L[i].o,p))return 1;
+        snprintf(n,sizeof(n),"L%02d_mlp_up",i);
+        snprintf(p,sizeof(p),"%s/%s_w8a8.rknn",dir,n); if(rk_load(&TK.L[i].mu,p))return 1;
+        snprintf(n,sizeof(n),"L%02d_mlp_down",i);
+        snprintf(p,sizeof(p),"%s/%s_w8a8.rknn",dir,n); if(rk_load(&TK.L[i].md,p))return 1;
+    }
+    TK.has_lm = (getenv("E9_NO_LMHEAD") == NULL);
+    if(TK.has_lm){
+        for(int k=0;k<LMS;k++){
+            snprintf(p,sizeof(p),"%s/lm_head_n32_s%d_w8a8.rknn",dir,k);
+            if(rk_load(&TK.lm[k],p))return 1;
+        }
+    }
+    snprintf(p,sizeof(p),"%s/w_final_norm.bin",dir);
+    FILE *f=fopen(p,"rb"); if(!f){printf("missing w_final_norm\n");return 1;}
+    if(fread(TK.w_final,sizeof(float),HID,f)!=HID){fclose(f);return 1;} fclose(f);
+    snprintf(p,sizeof(p),"%s/embed_fp16.bin",dir);
+    int efd=open(p,O_RDONLY); if(efd<0){printf("missing embed_fp16.bin\n");return 1;}
+    size_t esz=(size_t)VOCAB*HID*sizeof(unsigned short);
+    TK.embed=(unsigned short*)mmap(NULL,esz,PROT_READ,MAP_PRIVATE,efd,0);
+    if(TK.embed==MAP_FAILED){printf("embed mmap FAIL\n");return 1;} close(efd);
+    for(int i=0;i<ROT/2;i++) TK.inv_freq[i]=1.0f/powf(1e7f,(float)(2*i)/(float)ROT);
+    TK.x=(float*)malloc(HID*sizeof(float)); TK.h=(float*)malloc(HID*sizeof(float));
+    TK.x1=(float*)malloc(HID*sizeof(float)); TK.h2=(float*)malloc(HID*sizeof(float));
+    TK.act=(float*)malloc(FFN*sizeof(float)); TK.ao=(float*)malloc(HID*sizeof(float));
+    TK.pos=0;
+    printf("E10 THINKER READY core012=%d lm=%d\n",!core0,TK.has_lm); fflush(stdout);
+    return 0;
+}
+
+const float *e5_get_embed(int tok){
+    static float tmp[HID];
+    const unsigned short *er=TK.embed+(size_t)tok*HID;
+    for(int d=0;d<HID;d++) tmp[d]=half2f(er[d]);
+    return tmp;
+}
+
+void e5_reset(void){
+    TK.pos=0;
+    for(int i=0;i<NL;i++){
+        if(TK.L[i].full) memset(TK.kcache[i/4],0,(size_t)MAXSEQ*HKV*HD*sizeof(float)),
+                         memset(TK.vcache[i/4],0,(size_t)MAXSEQ*HKV*HD*sizeof(float));
+        else memset(TK.gdn_state[i],0,(size_t)H*D*D*sizeof(float)),
+             memset(TK.conv_hist[i],0,3*QKV*sizeof(float));
+    }
+}
+
+/* Load M=64/256 prefill state saved by e4b_model.c (E7.1 format). */
+int e5_load_state(const char *dir){
+    char n[64], p[640];
+    if(read_i32(dir,"state_pos",&TK.pos))return 1;
+    for(int i=0;i<NL;i++){
+        snprintf(n,sizeof(n),"L%02d",i);
+        if(TK.L[i].full){
+            int kl=0; char k[96],v[96],l[96];
+            snprintf(k,sizeof(k),"k_cache_%s",n);
+            snprintf(v,sizeof(v),"v_cache_%s",n);
+            snprintf(l,sizeof(l),"kv_len_%s",n);
+            if(read_i32(dir,l,&kl))return 1;
+            if(kl>MAXSEQ){printf("bad kv_len %d\n",kl);return 1;}
+            if(read_f32(dir,k,TK.kcache[i/4],(size_t)kl*HKV*HD))return 1;
+            if(read_f32(dir,v,TK.vcache[i/4],(size_t)kl*HKV*HD))return 1;
+        }else{
+            char g[96],c[96];
+            snprintf(g,sizeof(g),"gdn_state_%s",n);
+            snprintf(c,sizeof(c),"conv_hist_%s",n);
+            if(read_f32(dir,g,TK.gdn_state[i],(size_t)H*D*D))return 1;
+            if(read_f32(dir,c,TK.conv_hist[i],(size_t)3*QKV))return 1;
+        }
+    }
+    printf("E10 STATE LOADED pos=%d\n",TK.pos); fflush(stdout);
+    return 0;
+}
+
+/* Returns next token (or -1 on error); fills feat6144=[L0,L16,L23] if non-NULL.
+ * custom_emb: if non-NULL, use this HID-dim vector instead of token embedding
+ * (used for injecting 64 visual tokens into Thinker's input sequence). */
+int e5_step(int tok, const float *custom_emb, float *feat6144, int skip_lm){
+    float *x=TK.x,*h=TK.h,*x1=TK.x1,*h2=TK.h2,*act=TK.act,*ao=TK.ao;
+    if(custom_emb) memcpy(x,custom_emb,HID*sizeof(float));
+    else {
+        const unsigned short *er=TK.embed+(size_t)tok*HID;
+        for(int d=0;d<HID;d++) x[d]=half2f(er[d]);
+    }
+    int pos=TK.pos;
+    float cs[ROT],sn[ROT];
+    for(int d=0;d<ROT;d++){float v=(float)pos*TK.inv_freq[d%(ROT/2)];cs[d]=cosf(v);sn[d]=sinf(v);}
+    float e6_0[HID], e6_16[HID], e6_23[HID];
+    for(int i=0;i<NL;i++){
+        rmsnorm(x,TK.L[i].w_in,h,HID); rk_run(&TK.L[i].qkv,h);
+        if(TK.L[i].full){
+            float qp[QDIM],kp[KVDIM],vp[KVDIM];
+            rk_out_f32(&TK.L[i].qkv,0,qp,QDIM);
+            rk_out_f32(&TK.L[i].qkv,1,kp,KVDIM);
+            rk_out_f32(&TK.L[i].qkv,2,vp,KVDIM);
+            full_step(qp,kp,vp,TK.L[i].w_qnorm,TK.L[i].w_knorm,cs,sn,ao,
+                      TK.kcache[i/4],TK.vcache[i/4],pos);
+        }else{
+            float a16[16],b16[16],qkv_f[QKV],z[HID];
+            rk_out_f32(&TK.L[i].qkv,0,a16,16);
+            rk_out_f32(&TK.L[i].qkv,1,b16,16);
+            rk_out_f32(&TK.L[i].qkv,2,qkv_f,QKV);
+            rk_out_f32(&TK.L[i].qkv,3,z,HID);
+            gdn_step(qkv_f,z,b16,a16,TK.L[i].w_conv,TK.L[i].w_Alog,TK.L[i].w_dtb,
+                     TK.L[i].w_gdn_norm,TK.conv_hist[i],TK.gdn_state[i],ao);
+        }
+        rk_run(&TK.L[i].o,ao);
+        float o_f[HID]; rk_out_f32(&TK.L[i].o,0,o_f,HID);
+        for(int d=0;d<HID;d++) x1[d]=x[d]+o_f[d];
+        rmsnorm(x1,TK.L[i].w_post,h2,HID); rk_run(&TK.L[i].mu,h2);
+        float g[FFN],u[FFN];
+        rk_out_f32(&TK.L[i].mu,0,g,FFN); rk_out_f32(&TK.L[i].mu,1,u,FFN);
+        for(int j=0;j<FFN;j+=4)
+            vst1q_f32(act+j,vmulq_f32(vsilu_fast(vld1q_f32(g+j)),vld1q_f32(u+j)));
+        rk_run(&TK.L[i].md,act);
+        float d_f[HID]; rk_out_f32(&TK.L[i].md,0,d_f,HID);
+        for(int d=0;d<HID;d++) x[d]=x1[d]+d_f[d];
+        if(i==0) memcpy(e6_0,x,HID*sizeof(float));
+        else if(i==16) memcpy(e6_16,x,HID*sizeof(float));
+        else if(i==23) memcpy(e6_23,x,HID*sizeof(float));
+    }
+    int best=-1;
+    if(TK.has_lm && !skip_lm){
+        rmsnorm(x,TK.w_final,h,HID);
+        best=0; float bv=-1e30f;
+        for(int k=0;k<LMS;k++){
+            rk_run(&TK.lm[k],h);
+            signed char *o=(signed char*)TK.lm[k].omem[0]->virt_addr;
+            float sc=TK.lm[k].osc[0]; int zp=TK.lm[k].ozp[0];
+            for(int v=0;v<VCHUNK;v++){
+                float val=(float)(o[v]-zp)*sc;
+                if(val>bv){bv=val;best=k*VCHUNK+v;}
+            }
+        }
+    }
+    if(feat6144){
+        memcpy(feat6144,e6_0,HID*sizeof(float));
+        memcpy(feat6144+HID,e6_16,HID*sizeof(float));
+        memcpy(feat6144+2*HID,e6_23,HID*sizeof(float));
+    }
+    TK.pos++;
+    return best;
+}
+#endif /* E10_LIB */
