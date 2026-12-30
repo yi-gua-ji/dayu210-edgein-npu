@@ -112,6 +112,7 @@ python src/e76_pc_duplex.py --tts        # 麦克风 → 决策 → 语音朗读
 - `docs/e9-1-board-recovery.md` — `/dev/rknpu` DRM 路径修复与借出期间系统取证
 - `docs/e9-2-real-vision-loop.md`、`docs/e9-3-real-npu-video.md`、`docs/e9-4-board-native-voice.md` — 真实宣传片视觉问答与板端原生语音闭环
 - `docs/e10-resident-streaming.md` — 常驻单进程流式 Runtime 与官方定制 runtime 差距分析
+- `docs/e11-0-e11-1-memory-audit.md` — RKNN 内存审计、精确分段计时与分阶段加载实测
 
 **正确性与驱动问题**
 - `docs/e7-e70-e71-handoff.md` — Prefill/Decode 状态衔接与长序列漂移

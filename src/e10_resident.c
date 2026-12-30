@@ -40,6 +40,13 @@ extern void e4b_release(void);
 extern int e4b_is_ready(void);
 
 static double now_ms(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return ts.tv_sec*1000.0+ts.tv_nsec/1e6;}
+static void mem_snap(const char *tag){
+    long av=-1,rss=-1; FILE *f=fopen("/proc/meminfo","rb"); char l[256];
+    if(f){while(fgets(l,sizeof(l),f))if(!strncmp(l,"MemAvailable:",13)){sscanf(l+13,"%ld",&av);break;}fclose(f);}
+    f=fopen("/proc/self/status","rb");
+    if(f){while(fgets(l,sizeof(l),f))if(!strncmp(l,"VmRSS:",6)){sscanf(l+6,"%ld",&rss);break;}fclose(f);}
+    printf("E11 MEM %-20s avail=%ldMB rss=%ldMB\n",tag,av/1024,rss/1024); fflush(stdout);
+}
 static int send_all(int fd,const void *b,size_t n){const char *p=(const char*)b;while(n){ssize_t k=send(fd,p,n,0);if(k<=0)return -1;p+=k;n-=k;}return 0;}
 static int send_line(int fd,const char *s){return send_all(fd,s,strlen(s));}
 /* read one line without blocking on next payload */
@@ -84,9 +91,17 @@ static int vision_init(const char *path){
     return 0;
 }
 
+static void vision_release(void){
+    if(!vctx)return;
+    rknn_destroy(vctx);
+    vctx=0; vmem_in=vmem_out=0;
+}
 static double vision_run(const float *pixels){
     memcpy(vmem_in->virt_addr,pixels,VN*VD*4);
-    double t0=now_ms(); rknn_run(vctx,NULL); double ms=now_ms()-t0;
+    double t0=now_ms(); rknn_run(vctx,NULL);
+    rknn_mem_sync(vctx,vmem_out,RKNN_MEMORY_SYNC_FROM_DEVICE);
+    usleep(100000);
+    double ms=now_ms()-t0;
     memcpy(img_vec,vmem_out->virt_addr,VTOK*EDIM*4);
     return ms;
 }
@@ -103,16 +118,24 @@ int main(int argc,char**argv){
     int codec_core = getenv("E810_CODEC_CORE") ? atoi(getenv("E810_CODEC_CORE")) : 1;
     int t_core = getenv("E810_CORE") ? atoi(getenv("E810_CORE")) : 0;
     double t0=now_ms();
-    if(vision_init(vision_p))return 1;
-    if(e5_init(thinker_dir,core012))return 1;
     int m64 = getenv("E10_M64") != NULL;
-    if(m64 && e4b_init(pf_dir,core012))return 1;
-    if(e84_init(talker_dir,codec_p,t_core,codec_core,1,!m64))return 1;
-    printf("E10 M64_PREFILL=%d\n",m64); fflush(stdout);
-    /* warm up vision once with zeros so first real frame has no lazy init */
-    static float zero_px[VN*VD];
-    double vt=vision_run(zero_px);
-    printf("E10 READY init_ms=%.1f vision_warm_ms=%.1f\n",now_ms()-t0,vt);fflush(stdout);
+    int staged = getenv("E11_STAGED") != NULL;
+    int m1_ready = !staged;
+    if(!staged){
+        if(vision_init(vision_p))return 1;
+        if(e5_init(thinker_dir,core012))return 1;
+        const char *sf=getenv("E11_STATE_FILE");
+        if(sf && e5_load_state(sf)){printf("E11 STATE LOAD FAIL\n");return 1;}
+        if(m64 && e4b_init(pf_dir,core012))return 1;
+        if(e84_init(talker_dir,codec_p,t_core,codec_core,1,!m64))return 1;
+        static float zero_px[VN*VD];
+        double vt=vision_run(zero_px);
+        printf("E10 READY init_ms=%.1f vision_warm_ms=%.1f\n",now_ms()-t0,vt);fflush(stdout);
+    }else{
+        printf("E11 STAGED READY init_ms=%.1f (lazy A/B/C)\n",now_ms()-t0);fflush(stdout);
+    }
+    printf("E10 M64_PREFILL=%d STAGED=%d\n",m64,staged); fflush(stdout);
+    mem_snap("READY");
 
     int srv=socket(AF_INET,SOCK_STREAM,0); int one=1;
     setsockopt(srv,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
@@ -129,14 +152,17 @@ int main(int argc,char**argv){
             int cl=getline_fd(fd,cmd,sizeof(cmd));
             if(cl<0)break;
             if(!strncmp(cmd,"BYE",3)){send_line(fd,"OK\n");break;}
-            if(!strncmp(cmd,"RESET",5)){e5_reset();e84_reset();send_line(fd,"OK\n");continue;}
+            if(!strncmp(cmd,"RESET",5)){if(m1_ready){e5_reset();e84_reset();}send_line(fd,"OK\n");continue;}
             if(!strncmp(cmd,"VISION ",7)){
                 int nb=atoi(cmd+7);
                 if(nb!=VN*VD*4){send_line(fd,"ERR bad vision bytes\n");continue;}
                 float px[VN*VD];
                 if(recv_all(fd,px,nb)<0)break;
+                if(staged){double a=now_ms();if(vision_init(vision_p)){send_line(fd,"ERR vision init\n");break;}
+                           printf("E11 A_VISION_LOAD %.1f ms\n",now_ms()-a);fflush(stdout);mem_snap("A_LOADED");}
                 double ms=vision_run(px);
                 char rep[64]; snprintf(rep,sizeof(rep),"VTIME %.1f\n",ms); send_line(fd,rep);
+                if(staged){vision_release();mem_snap("A_FREED");}
                 continue;
             }
             if(!strncmp(cmd,"ASK ",4)){
@@ -152,9 +178,11 @@ int main(int argc,char**argv){
                     ids[i]=(int)v; p=end;
                 }
                 double t_start=now_ms(), first_audio=-1;
+                double t_xin=0,t_m64load=0,t_m64run=0,t_save=0,t_load=0,t_rel=0,t_tail=0,t_gen=0,t_talk=0;
                 int cur=-1, bad=0;
                 float feat[3*2048], pcm[1920]; int codes[16];
-                /* M=64 batched prefill for first ntok-1 tokens (visual + text) */
+                /* build embedding input sequence */
+                double s0=now_ms();
                 static float xin[256*2048];
                 for(int i=0;i<ntok-1;i++){
                     int id=ids[i];
@@ -165,38 +193,78 @@ int main(int argc,char**argv){
                     }else memcpy(xin+(size_t)i*2048,e5_get_embed(id),2048*sizeof(float));
                 }
                 if(bad)continue;
-                int npre=ntok-1, n64=getenv("E10_M64")?(npre/64)*64:0;
-                double pf=0;
-                if(n64>0 && getenv("E10_M64")){
-                    pf=e4b_prefill(xin,n64);
-                    e4b_save_state("/data/local/tmp/rkllm-npu/e10_state");
-                    if(e5_load_state("/data/local/tmp/rkllm-npu/e10_state")){
-                        send_line(fd,"ERR state load\n");continue;
+                t_xin=now_ms()-s0;
+                int skip_pf = (getenv("E11_SKIP_PREFILL") != NULL);
+                int tail_from = getenv("E11_TAIL_FROM") ? atoi(getenv("E11_TAIL_FROM")) : 0;
+                int npre=skip_pf?0:(ntok-1), use_m64=(!skip_pf&&(m64||staged))?(npre/64)*64:0;
+                if(skip_pf && tail_from>0){
+                    double a=now_ms();
+                    for(int i=tail_from;i<ntok-1;i++){
+                        int id=ids[i]; const float *ce=(id<0)?img_vec+(size_t)(-1-id)*EDIM:NULL;
+                        e5_step(id,ce,NULL,1);
                     }
-                    e4b_release();
-                }else e5_reset();
-                char prep[96]; snprintf(prep,sizeof(prep),"PREFILL %.1f ms (M=64:%d tok + M=1:%d tok)\n",pf,n64,npre-n64);
-                send_line(fd,prep);
-                for(int i=n64;i<npre;i++){
+                    t_tail=now_ms()-a;
+                }
+                int have_state=0;
+                if(use_m64>0){
+                    double a=now_ms();
+                    if(staged && !e4b_is_ready()){ if(e4b_init(pf_dir,core012)){send_line(fd,"ERR m64 init\n");continue;} }
+                    t_m64load=now_ms()-a;
+                    if(staged) mem_snap("B_M64_LOADED");
+                    a=now_ms(); e4b_prefill(xin,use_m64); t_m64run=now_ms()-a;
+                    a=now_ms(); e4b_save_state("/data/local/tmp/rkllm-npu/e10_state"); t_save=now_ms()-a;
+                    have_state=1;
+                    a=now_ms(); e4b_release(); t_rel=now_ms()-a;
+                    if(staged) mem_snap("B_M64_FREED");
+                }
+                if(staged && !m1_ready){
+                    double a=now_ms();
+                    if(e5_init(thinker_dir,core012)){send_line(fd,"ERR e5 init\n");continue;}
+                    if(have_state){a=now_ms();if(e5_load_state("/data/local/tmp/rkllm-npu/e10_state")){
+                        send_line(fd,"ERR state load\n");continue;} t_load=now_ms()-a;}
+                    else e5_reset();
+                    if(e84_init(talker_dir,codec_p,t_core,codec_core,1,1)){
+                        send_line(fd,"ERR e84 init\n");continue;}
+                    m1_ready=1;
+                    printf("E11 C_READY %.1f ms\n",now_ms()-a);fflush(stdout);
+                    mem_snap("C_READY");
+                }else{
+                    if(have_state){double a=now_ms();if(e5_load_state("/data/local/tmp/rkllm-npu/e10_state")){
+                        send_line(fd,"ERR state load\n");continue;} t_load=now_ms()-a;}
+                    else if(!skip_pf) e5_reset();
+                }
+                double a=now_ms();
+                for(int i=use_m64;i<npre;i++){
                     int id=ids[i]; const float *ce=NULL;
                     if(id<0) ce=img_vec+(size_t)(-1-id)*EDIM;
                     e5_step(id,ce,NULL,1);
                 }
-                cur=-1;
+                t_tail=now_ms()-a;
+                /* PREFILL reported only AFTER full prefill (M64 + M1 tail) */
+                char prep[160];
+                snprintf(prep,sizeof(prep),"PREFILL %.1f ms (M64:%d tok + M1:%d tok)\n",
+                         t_m64run+t_tail,use_m64,npre-use_m64);
+                send_line(fd,prep);
+                char split[320];
+                snprintf(split,sizeof(split),"SPLIT xin=%.1f m64_load=%.1f m64_run=%.1f state_save=%.1f "
+                         "state_load=%.1f m64_release=%.1f m1_tail=%.1f\n",
+                         t_xin,t_m64load,t_m64run,t_save,t_load,t_rel,t_tail);
+                send_line(fd,split);
                 /* generation: token-level streaming E6 -> Talker -> Codec -> PCM */
                 int feed=ids[ntok-1];
                 for(int s=0;s<max_new && feed>=0;s++){
                     double ts=now_ms();
                     cur=e5_step(feed,NULL,feat,0);
-                    double tm=now_ms()-ts;
+                    double tm=now_ms()-ts; t_gen+=tm;
                     char rep[96]; snprintf(rep,sizeof(rep),"TOKEN %d %.1f\n",cur,tm); send_line(fd,rep);
-                    double tt=e84_frame(feat,codes,pcm);
+                    double tt=e84_frame(feat,codes,pcm); t_talk+=tt;
                     send_line(fd,"AUDIO 7680\n"); send_all(fd,pcm,7680);
                     char rep2[64]; snprintf(rep2,sizeof(rep2),"FRAME %.1f\n",tt); send_line(fd,rep2);
                     if(first_audio<0) first_audio=now_ms()-t_start;
                     feed=cur;
                 }
-                char rep[96]; snprintf(rep,sizeof(rep),"DONE %.1f %.1f\n",now_ms()-t_start,first_audio);
+                char rep[160]; snprintf(rep,sizeof(rep),"DONE %.1f %.1f gen=%.1f talker_codec=%.1f\n",
+                                        now_ms()-t_start,first_audio,t_gen,t_talk);
                 send_line(fd,rep);
                 break;
             }
