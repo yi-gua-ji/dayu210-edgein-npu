@@ -110,6 +110,7 @@ static int rk_load(RK *r,const char *path){
     r->in_bytes=in_e*(r->ia.type==RKNN_TENSOR_INT8?1:(r->ia.type==RKNN_TENSOR_FLOAT16?2:4));
     r->isc=qnt_scale(&r->ia); r->izp=(r->ia.qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC)?r->ia.zp:0;
     r->imem=rknn_create_mem(r->ctx,r->in_bytes);
+    if(!r->imem){printf("E94 IMEM FAIL %s\n",path);return 1;}
     rknn_set_io_mem(r->ctx,r->imem,&r->ia);
     rknn_input_output_num io; memset(&io,0,sizeof(io));
     rknn_query(r->ctx,RKNN_QUERY_IN_OUT_NUM,&io,sizeof(io));
@@ -120,6 +121,7 @@ static int rk_load(RK *r,const char *path){
         size_t oe=1; for(uint32_t d=0;d<r->oa[i].n_dims;d++) oe*=r->oa[i].dims[d];
         size_t esz=(r->oa[i].type==RKNN_TENSOR_INT8)?1:(r->oa[i].type==RKNN_TENSOR_FLOAT16?2:4);
         r->omem[i]=rknn_create_mem(r->ctx,oe*esz);
+        if(!r->omem[i]){printf("E94 OMEM FAIL %s out%d\n",path,i);return 1;}
         rknn_set_io_mem(r->ctx,r->omem[i],&r->oa[i]);
         r->osc[i]=qnt_scale(&r->oa[i]);
         r->ozp[i]=(r->oa[i].qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC)?r->oa[i].zp:0;
@@ -335,8 +337,11 @@ int main(int argc,char **argv){
         if((i+1)%6==0){printf("LOADED %d/24 layers\n",i+1);fflush(stdout);}
     }
     RK lm[LMS]; memset(lm,0,sizeof(lm));
-    for(int k=0;k<LMS;k++){snprintf(p,sizeof(p),"%s/lm_head_n32_s%d_w8a8.rknn",dir,k);if(rk_load(&lm[k],p))return 1;}
-    printf("LOADED LM HEAD 32 shards\n"); fflush(stdout);
+    const int no_lm = (getenv("E9_NO_LMHEAD") != NULL);
+    if(!no_lm){
+        for(int k=0;k<LMS;k++){snprintf(p,sizeof(p),"%s/lm_head_n32_s%d_w8a8.rknn",dir,k);if(rk_load(&lm[k],p))return 1;}
+        printf("LOADED LM HEAD 32 shards\n"); fflush(stdout);
+    }
     float w_final[HID];
     snprintf(p,sizeof(p),"%s/w_final_norm.bin",dir);
     FILE *f=fopen(p,"rb"); if(!f){printf("missing w_final_norm\n");return 1;}
@@ -355,7 +360,8 @@ int main(int argc,char **argv){
     float *act=(float*)malloc(FFN*sizeof(float)), *ao=(float*)malloc(HID*sizeof(float));
     // E6: intermediate hidden-state capture (decision [8,10,12] + talker [0,16,23])
     const int e6_layers[6] = {0, 8, 10, 12, 16, 23};
-    int e6_on = (getenv("E6_DUMP") != NULL) || (getenv("E7_HIDDEN_HOST") != NULL);
+    int e6_on = (getenv("E6_DUMP") != NULL) || (getenv("E7_HIDDEN_HOST") != NULL) ||
+                (getenv("E9_FEAT_OUT") != NULL);
     const char *e6_path = getenv("E6_DUMP_FILE");
     FILE *ef = e6_path ? fopen(e6_path, "wb") : NULL;
     float (*e6_feat)[6][HID] = e6_on ? (float (*)[6][HID])calloc(ntok, sizeof(*e6_feat)) : NULL;
@@ -385,6 +391,18 @@ int main(int argc,char **argv){
         printf("E7 STATE LOADED pos=%d dir=%s\n",pos,e7_load);fflush(stdout);
     }
     const int e7_fixed = (getenv("E7_FIXED_TOKENS") != NULL);
+    int *e9_tokens = NULL;
+    const char *tf = getenv("E9_TOKENS_FILE");
+    if(tf){
+        FILE *tfp=fopen(tf,"rb");
+        if(!tfp){printf("E9 TOKENS OPEN FAIL %s\n",tf);return 1;}
+        e9_tokens=(int*)calloc(ntok,sizeof(int));
+        if(fread(e9_tokens,sizeof(int),ntok,tfp)!=(size_t)ntok){
+            printf("E9 TOKENS SHORT %s\n",tf);return 1;
+        }
+        fclose(tfp);
+        printf("E9 TOKENS LOADED %s n=%d first=%d\n",tf,ntok,e9_tokens[0]);fflush(stdout);
+    }
     const int e7_early = (getenv("E7_EARLY_EXIT") != NULL);
     Dec dec; float (*dec_hist)[DL][DHID] = NULL;
     if(e7_early){
@@ -419,6 +437,7 @@ int main(int argc,char **argv){
         double t0=now_ms();
         int skip_lm=0, slot=step%DT;
         if(e7_fixed) cur_tok=100+step;
+        if(e9_tokens) cur_tok=e9_tokens[step];
         const unsigned short *er=embed+(size_t)cur_tok*HID;
         for(int d=0;d<HID;d++) x[d]=half2f(er[d]);
         float cs[ROT],sn[ROT];
@@ -486,7 +505,7 @@ int main(int argc,char **argv){
             }
         }
         int best=-1;
-        if(skip_lm){
+        if(skip_lm || e9_tokens || no_lm){
             best = (100 + step + 1) % VOCAB;
         } else {
         rmsnorm(x,w_final,h,HID);
@@ -543,6 +562,16 @@ int main(int argc,char **argv){
             }
         }
         printf("E7 STATE SAVED pos=%d dir=%s\n",pos,e7_save);
+    }
+    const char *fo = getenv("E9_FEAT_OUT");
+    if(fo && e6_feat && ntok>0){
+        float feat6144[3*HID];
+        memcpy(feat6144,      e6_feat[ntok-1][0], HID*sizeof(float)); // layer 0
+        memcpy(feat6144+HID,  e6_feat[ntok-1][4], HID*sizeof(float)); // layer 16
+        memcpy(feat6144+2*HID,e6_feat[ntok-1][5], HID*sizeof(float)); // layer 23
+        FILE *fp=fopen(fo,"wb");
+        if(fp){fwrite(feat6144,sizeof(float),3*HID,fp);fclose(fp);
+               printf("E9 FEAT OUT %s (6144 floats from layers 0,16,23)\n",fo);fflush(stdout);}
     }
     if(ef) fclose(ef);
     return 0;

@@ -63,7 +63,10 @@ static RK *rk_get(const char *dir, const char *name, int in_e, int out_e){
     char p[640]; snprintf(p,sizeof(p),"%s/%s.rknn",dir,name);
     RK *r=&g_rk[g_nrk++]; snprintf(r->name,sizeof(r->name),"%s",name);
     r->in_e=in_e; r->out_e=out_e;
-    if(rknn_init(&r->ctx,p,0,0,NULL)<0 || rknn_set_core_mask(r->ctx,codec_core_mask(g_core))<0){
+    printf("E94 LOAD %s\n", p); fflush(stdout);
+    int rr = rknn_init(&r->ctx,p,0,0,NULL);
+    if(rr < 0) printf("E94 RKNN_INIT FAIL %s ret=%d\n",p,rr);
+    if(rr<0 || rknn_set_core_mask(r->ctx,codec_core_mask(g_core))<0){
         printf("rknn_init FAIL %s\n",p);return NULL;
     }
     rknn_tensor_attr ia,oa; memset(&ia,0,sizeof(ia)); memset(&oa,0,sizeof(oa));

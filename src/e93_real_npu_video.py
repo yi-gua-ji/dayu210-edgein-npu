@@ -136,7 +136,7 @@ def draw_frame(t):
     else:
         txt(d,(36,424),"说明：画面、视觉塔 VTIME、RKLLM PERF 与回答文本均来自 2026-12-30 DAYU210 真实运行。",f3,TXT)
         txt(d,(36,462),"RKLLM 准确识别「折叠屏」与铰链材质，但型号受知识截止限制误认成旧机型；这是真实模型输出。",f3,MUT)
-        txt(d,(36,500),"声音为上述真实回答文本的神经配音；板端 Talker→Codec 原生语音输出将在 E9.4 接入。",f3,MUT)
+        txt(d,(36,500),"声音：真实回答文本朗读 + 板端 Talker→Codec 原生 PCM（1.28s，由回答 E6 隐藏态驱动，24kHz）。",f3,MUT)
         txt(d,(36,560),"真实数据：3s 帧 VTIME 624ms / prefill 1334ms(85tok) / gen 16463ms(127tok)",f4,CYAN)
         txt(d,(36,584),"         85s 帧 VTIME 620ms / prefill 1386ms(94tok) / gen 8536ms(66tok)",f4,CYAN)
 
