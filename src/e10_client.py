@@ -6,6 +6,7 @@ from transformers import AutoTokenizer
 
 VS = 248053   # <|vision_start|>
 VE = 248054   # <|vision_end|>
+VPAD = 248056 # <|image_pad|>
 VTOK = 64
 
 
@@ -25,11 +26,17 @@ def main():
     ap.add_argument("--port", type=int, default=18890)
     ap.add_argument("--wav", default="e10_stream_pcm.wav")
     ap.add_argument("--tok-dir", default=None)
+    ap.add_argument("--ids", default=None, help="explicit space-separated token ids (skip tokenizer)")
     a = ap.parse_args()
 
     tok = AutoTokenizer.from_pretrained(a.tok_dir, local_files_only=True, trust_remote_code=True)
-    ids = [VS] + [-1 - k for k in range(VTOK)] + [VE] + \
-          tok.encode(a.question, add_special_tokens=False)
+    if a.ids:
+        ids = [int(x) for x in a.ids.split()]
+    else:
+        prefix = tok.encode('<|im_start|>user\n<|vision_start|>', add_special_tokens=False)
+        suffix = tok.encode('<|vision_end|>' + a.question + '<|im_end|>\n<|im_start|>assistant\n',
+                            add_special_tokens=False)
+        ids = prefix + [-1 - k for k in range(VTOK)] + suffix
     s = socket.create_connection((a.host, a.port), timeout=600)
     f = s.makefile("rb")
 
@@ -62,7 +69,7 @@ def main():
             ln3 = read_line(f)
             if first_audio is None:
                 first_audio = time.time() - t0
-            print(f"  FRAME {ln3}  first_audio={first_audio:.2f}s", flush=True)
+            print(f"  {ln3}  first_audio={first_audio:.2f}s", flush=True)
         elif ln.startswith("DONE "):
             print("DONE:", ln, f"wall={time.time()-t0:.2f}s", flush=True)
             break
@@ -79,7 +86,7 @@ def main():
             w.writeframes((np.clip(x, -1, 1) * 32767).astype(np.int16).tobytes())
         print("PCM", len(x), "peak", float(np.abs(x).max()), "->", a.wav, flush=True)
     print("TOKENS", toks, flush=True)
-    print("TEXT", tok.decode(toks), flush=True)
+    print("TEXT", tok.decode(toks, skip_special_tokens=True), flush=True)
 
 
 if __name__ == "__main__":

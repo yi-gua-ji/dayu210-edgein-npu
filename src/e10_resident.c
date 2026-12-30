@@ -33,9 +33,11 @@ extern int e4b_init(const char *dir, int core0);
 extern double e4b_prefill(const float *x_in, int ntok);
 extern int e4b_save_state(const char *dir);
 extern int e84_init(const char *dir, const char *codec_path, int core_talker,
-                    int core_codec, int codec_frames);
+                    int core_codec, int codec_frames, int preload);
 extern void e84_reset(void);
 extern double e84_frame(const float *feat6144, int *codes, float *pcm_out);
+extern void e4b_release(void);
+extern int e4b_is_ready(void);
 
 static double now_ms(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return ts.tv_sec*1000.0+ts.tv_nsec/1e6;}
 static int send_all(int fd,const void *b,size_t n){const char *p=(const char*)b;while(n){ssize_t k=send(fd,p,n,0);if(k<=0)return -1;p+=k;n-=k;}return 0;}
@@ -103,8 +105,10 @@ int main(int argc,char**argv){
     double t0=now_ms();
     if(vision_init(vision_p))return 1;
     if(e5_init(thinker_dir,core012))return 1;
-    if(e4b_init(pf_dir,core012))return 1;
-    if(e84_init(talker_dir,codec_p,t_core,codec_core,1))return 1;
+    int m64 = getenv("E10_M64") != NULL;
+    if(m64 && e4b_init(pf_dir,core012))return 1;
+    if(e84_init(talker_dir,codec_p,t_core,codec_core,1,!m64))return 1;
+    printf("E10 M64_PREFILL=%d\n",m64); fflush(stdout);
     /* warm up vision once with zeros so first real frame has no lazy init */
     static float zero_px[VN*VD];
     double vt=vision_run(zero_px);
@@ -161,14 +165,15 @@ int main(int argc,char**argv){
                     }else memcpy(xin+(size_t)i*2048,e5_get_embed(id),2048*sizeof(float));
                 }
                 if(bad)continue;
-                int npre=ntok-1, n64=(npre/64)*64;
+                int npre=ntok-1, n64=getenv("E10_M64")?(npre/64)*64:0;
                 double pf=0;
-                if(n64>0){
+                if(n64>0 && getenv("E10_M64")){
                     pf=e4b_prefill(xin,n64);
                     e4b_save_state("/data/local/tmp/rkllm-npu/e10_state");
                     if(e5_load_state("/data/local/tmp/rkllm-npu/e10_state")){
                         send_line(fd,"ERR state load\n");continue;
                     }
+                    e4b_release();
                 }else e5_reset();
                 char prep[96]; snprintf(prep,sizeof(prep),"PREFILL %.1f ms (M=64:%d tok + M=1:%d tok)\n",pf,n64,npre-n64);
                 send_line(fd,prep);

@@ -584,7 +584,7 @@ static TalkerSt TK84;
 static const int E84_GS[5]={1,2,4,7,11}, E84_GE[5]={2,4,7,11,16};
 
 int e84_init(const char *dir, const char *codec_path, int core_talker,
-             int core_codec, int codec_frames){
+             int core_codec, int codec_frames, int preload){
     memset(&TK84,0,sizeof(TK84));
     snprintf(TK84.dir,sizeof(TK84.dir),"%s",dir);
     g_core=core_talker; g_codec_core=core_codec;
@@ -613,8 +613,8 @@ int e84_init(const char *dir, const char *codec_path, int core_talker,
         TK84.RC[l].kc=(float*)calloc((size_t)16*KVDIM,sizeof(float));
         TK84.RC[l].vc=(float*)calloc((size_t)16*KVDIM,sizeof(float));
     }
-    /* preload all 177 subgraphs at startup (no lazy init during conversation) */
-    for(int r=0;r<2;r++){
+    /* preload all 177 subgraphs at startup unless sharing NPU memory with M=64 prefill */
+    if(preload) for(int r=0;r<2;r++){
         const char *pfx = r ? "T_residual_predictor_backbone_layers_" : "T_backbone_layers_";
         const char *fpfx = r ? "F_rp_L" : "F_backbone_L";
         for(int l=0;l<(r?2:NL);l++){

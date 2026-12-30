@@ -109,6 +109,9 @@ python src/e76_pc_duplex.py --tts        # 麦克风 → 决策 → 语音朗读
 - `docs/e8-11-rtf-below-one.md` — RTF 降到 1 以下：prefix KV 缓存与三核帧级并行
 - `docs/e8-12-demo-video.md`、`docs/e8-13-vision-duplex-demo.md`、`docs/e8-14-iphone-duo-demo.md` — 语音/视觉/宣传片版全双工演示视频
 - `docs/e8-10-rknpu-freq-and-sw-mitigation.md` — NPU 降频排查与软件纠错可行性
+- `docs/e9-1-board-recovery.md` — `/dev/rknpu` DRM 路径修复与借出期间系统取证
+- `docs/e9-2-real-vision-loop.md`、`docs/e9-3-real-npu-video.md`、`docs/e9-4-board-native-voice.md` — 真实宣传片视觉问答与板端原生语音闭环
+- `docs/e10-resident-streaming.md` — 常驻单进程流式 Runtime 与官方定制 runtime 差距分析
 
 **正确性与驱动问题**
 - `docs/e7-e70-e71-handoff.md` — Prefill/Decode 状态衔接与长序列漂移
@@ -121,6 +124,7 @@ python src/e76_pc_duplex.py --tts        # 麦克风 → 决策 → 语音朗读
 - **W8A8 声学模型**：提速 2.88×，但在部分工作点下声学概率会翻转，默认仍使用 FP16。
 - **真实打断待验收**：官方声学链路已接入常驻服务，但仍以单帧真实语音 mel 与回放隐藏态验证，需在连续对话中验收语义打断。
 - **原生语音输出已达实时（需看门狗）**：Talker prefix KV 缓存（首帧 291→70.7 ms）+ 三核分工（Talker `CORE_0` ∥ 两路 1 帧 Codec `CORE_1/CORE_2`）下，8 帧 601.3 ms、RTF 0.939、首帧音频 161 ms（5 次全达标）；RKNPU 0.9.8 长运行偶发挂起需进程级看门狗，且存在用户可接受的偶发静默数值错误，因此交互默认仍可回退 PC TTS。
+- **与官方 0.5～0.7 s 的差距**：官方开源仅含权重与 NVIDIA 参考 runtime，RK3588 芯片定制程序未公开；板端 NPU 内存池约 4 GB，M=64 预填充与 M=1 解码 + Talker 无法同驻，且自研 Thinker LM Head 尚未通过真实文本生成验收，详见 `docs/e10-resident-streaming.md`。
 
 ## 目录结构
 

@@ -837,7 +837,6 @@ static void *dual_worker(void *p) {
 }
 
 #ifndef E4B_NO_MAIN
-#ifndef E10_NO_MAIN
 int main(int argc, char **argv) {
     // RK3588 = 4x A76 + 4x A55; default to 4 big cores unless overridden.
     if (!getenv("OMP_NUM_THREADS")) omp_set_num_threads(4);
@@ -1151,6 +1150,24 @@ double e4b_prefill(const float *x_in, int ntok){
     E10_pos=ntok;
     return now_ms()-t0;
 }
+
+/* Release all 96 M=64 NPU contexts after prefill so Talker can load lazily. */
+void e4b_release(void){
+    if(!E10_ready)return;
+    for(int i=0;i<NL;i++){
+        RK *rks[4]={&E10L[i].qkv,&E10L[i].o,&E10L[i].mu,&E10L[i].md};
+        for(int k=0;k<4;k++){
+            RK *r=rks[k];
+            if(r->imem) rknn_destroy_mem(r->ctx,r->imem);
+            for(int j=0;j<8;j++) if(r->omem[j]) rknn_destroy_mem(r->ctx,r->omem[j]);
+            if(r->ctx) rknn_destroy(r->ctx);
+        }
+    }
+    E10_ready=0;
+    printf("E10 PREFILL CONTEXTS RELEASED\n"); fflush(stdout);
+}
+
+int e4b_is_ready(void){return E10_ready;}
 
 /* Save state in E7.1 format matching e5_load_state(). */
 int e4b_save_state(const char *sd){
