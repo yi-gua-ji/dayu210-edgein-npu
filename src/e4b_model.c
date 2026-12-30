@@ -732,18 +732,22 @@ static void forward_chunk(Layer *L, Session *S, const float *x_in, float *h, flo
                           float *h2, float *act, float *ao, float *ao_g,
                           float *x_buf, float *x_alt,
                           float *w_final, const float *cos_t, const float *sin_t,
-                          int off, int M, int lazy, int sid, double stage[10],
-                          const float * const *refs, double *sum_cos) {
+                          int off, int M, int active, int lazy, int sid, double stage[10],
+                          const float * const *refs, double *sum_cos, float *e6_out) {
     size_t lin_qkv[4] = {(size_t)M*16, (size_t)M*16, (size_t)M*QKV, (size_t)M*HID};
     size_t full_qkv[3] = {(size_t)M*QDIM, (size_t)M*KVDIM, (size_t)M*KVDIM};
     size_t mu_out[2] = {(size_t)M*FFN, (size_t)M*FFN};
     size_t o_out[1] = {(size_t)M*HID};
     float *xc = x_buf, *xn = x_alt;
-    memcpy(xc, x_in, M * HID * sizeof(float));
+    memset(xc, 0, M * HID * sizeof(float));
+    memcpy(xc, x_in, active * HID * sizeof(float));
     int depth = getenv("E4B_DEPTH") ? atoi(getenv("E4B_DEPTH")) : NL;
     if (depth < 1 || depth > NL) depth = NL;
     for (int i = 0; i < depth; i++) {
         g_cur_layer = i;
+        if(e6_out){ if(i==0) memcpy(e6_out, xc, HID*sizeof(float));
+                    else if(i==16) memcpy(e6_out+HID, xc, HID*sizeof(float));
+                    else if(i==23) memcpy(e6_out+2*HID, xc, HID*sizeof(float)); }
         char tag[32], n[64]; snprintf(tag, sizeof(tag), "L%02d_", i);
         if (lazy) {
             snprintf(n, sizeof(n), "%sqkv", tag);
@@ -763,15 +767,15 @@ static void forward_chunk(Layer *L, Session *S, const float *x_in, float *h, flo
         RK *rmd  = (sid == 1) ? L[i].md2  : &L[i].md;
         int qkv_fused = (rqkv->ia.type == RKNN_TENSOR_INT8) && !getenv("E4B_NOFUSE");
         int mu_fused = (rmu->ia.type == RKNN_TENSOR_INT8) && !getenv("E4B_NOFUSE");
-        if (qkv_fused) { pthread_mutex_lock(&g_npu_mu); rmsnorm_quant8(xc, L[i].w_in, rqkv, M, HID); rk_run_preq(rqkv); pthread_mutex_unlock(&g_npu_mu); ta = now_ms(); }
-        else { rmsnorm(xc, L[i].w_in, h, M, HID); ta = now_ms(); rk_run(rqkv, h); }
+        if (qkv_fused) { pthread_mutex_lock(&g_npu_mu); rmsnorm_quant8(xc, L[i].w_in, rqkv, active, HID); rk_run_preq(rqkv); pthread_mutex_unlock(&g_npu_mu); ta = now_ms(); }
+        else { rmsnorm(xc, L[i].w_in, h, active, HID); ta = now_ms(); rk_run(rqkv, h); }
         tb = now_ms();
         if (L[i].full) {
             full_attn_kernel(rqkv->out_f[0], rqkv->out_f[1], rqkv->out_f[2],
-                             L[i].w_qnorm, L[i].w_knorm, cos_t, sin_t, ao, M,
+                             L[i].w_qnorm, L[i].w_knorm, cos_t, sin_t, ao, active,
                              S->k_cache[i], S->v_cache[i], &S->kv_len[i], off);
             #pragma omp parallel for schedule(static)
-            for (int t = 0; t < M; t++) {
+            for (int t = 0; t < active; t++) {
                 for (int hh = 0; hh < HQ; hh++) {
                     const float *g = rqkv->out_f[0] + t * QDIM + hh * (HD * 2) + HD;
                     float *dst = ao_g + t * HID + hh * HD;
@@ -784,26 +788,26 @@ static void forward_chunk(Layer *L, Session *S, const float *x_in, float *h, flo
             rk_run(ro, ao_g);
         } else {
             gdn_kernel(rqkv->out_f[2], rqkv->out_f[3], rqkv->out_f[1], rqkv->out_f[0],
-                       L[i].w_conv, L[i].w_Alog, L[i].w_dtb, L[i].w_gdn_norm, ao, M,
+                       L[i].w_conv, L[i].w_Alog, L[i].w_dtb, L[i].w_gdn_norm, ao, active,
                        S->gdn_state[i], S->conv_hist[i], S->has_state[i], &S->sc);
             S->has_state[i] = 1;
             tc = now_ms();
             rk_run(ro, ao);
         }
         td = now_ms();
-        for (int j = 0; j < M*HID; j++) x1[j] = xc[j] + ro->out_f[0][j];
-        if (mu_fused) { pthread_mutex_lock(&g_npu_mu); rmsnorm_quant8(x1, L[i].w_post, rmu, M, HID); rk_run_preq(rmu); pthread_mutex_unlock(&g_npu_mu); te = now_ms(); }
-        else { rmsnorm(x1, L[i].w_post, h2, M, HID); te = now_ms(); rk_run(rmu, h2); }
+        for (int j = 0; j < active*HID; j++) x1[j] = xc[j] + ro->out_f[0][j];
+        if (mu_fused) { pthread_mutex_lock(&g_npu_mu); rmsnorm_quant8(x1, L[i].w_post, rmu, active, HID); rk_run_preq(rmu); pthread_mutex_unlock(&g_npu_mu); te = now_ms(); }
+        else { rmsnorm(x1, L[i].w_post, h2, active, HID); te = now_ms(); rk_run(rmu, h2); }
         tf = now_ms();
         #pragma omp parallel for schedule(static)
-        for (int j = 0; j < M*FFN; j += 4)
+        for (int j = 0; j < active*FFN; j += 4)
             vst1q_f32(act + j, vmulq_f32(vsilu_fast(vld1q_f32(rmu->out_f[0] + j)),
                                          vld1q_f32(rmu->out_f[1] + j)));
         tg = now_ms();
         rk_run(rmd, act);
         double th = now_ms();  // corrected: before any reference I/O
-        for (int j = 0; j < M*HID; j++) xn[j] = x1[j] + rmd->out_f[0][j];
-        if (refs) *sum_cos += cosine(xn, refs[i] + off * HID, M * HID);
+        for (int j = 0; j < active*HID; j++) xn[j] = x1[j] + rmd->out_f[0][j];
+        if (refs) *sum_cos += cosine(xn, refs[i] + off * HID, active * HID);
         if (stage) {
             stage[0] += ta - t0; stage[1] += tb - ta; stage[2] += tc - tb;
             stage[3] += td - tc; stage[4] += te - td; stage[5] += tf - te;
@@ -816,8 +820,8 @@ static void forward_chunk(Layer *L, Session *S, const float *x_in, float *h, flo
         }
         float *tmp = xc; xc = xn; xn = tmp;
     }
-    memcpy(x_buf, xc, M * HID * sizeof(float));
-    rmsnorm(xc, w_final, h, M, HID);
+    memcpy(x_buf, xc, active * HID * sizeof(float));
+    rmsnorm(xc, w_final, h, active, HID);
 }
 
 // P2: dual-stream interleaving — two independent sequences, shared RKNN contexts
@@ -832,7 +836,7 @@ static void *dual_worker(void *p) {
     DualArg *a = (DualArg *)p;
     forward_chunk(a->L, a->S, a->x_in, a->h, a->x1, a->h2, a->act, a->ao, a->ao_g,
                   a->x_buf, a->x_alt, a->w_final, a->cos_t, a->sin_t,
-                  a->off, a->M, a->lazy, a->sid, NULL, NULL, NULL);
+                  a->off, a->M, a->M, a->lazy, a->sid, NULL, NULL, NULL, NULL);
     return NULL;
 }
 
@@ -947,7 +951,7 @@ int main(int argc, char **argv) {
         for (int off = 0; off < total; off += M) {
             double t0 = now_ms();
             forward_chunk(L, &S, in_all + off*HID, h, x1, h2, act, ao, ao_g, x_buf, x_alt,
-                          w_final, cos_t, sin_t, off, M, lazy, 0, NULL, refs, &sum_cos);
+                          w_final, cos_t, sin_t, off, M, M, lazy, 0, NULL, refs, &sum_cos, NULL);
             compute_ms += now_ms() - t0;
             double cfin = cosine(h, ref_final + off*HID, M*HID);
             printf("VERIFY off=%3d cos_final=%.6f\n", off, cfin); fflush(stdout);
@@ -1033,8 +1037,8 @@ int main(int argc, char **argv) {
             double t0 = now_ms();
             for (int off = 0; off < total; off += M)
                 forward_chunk(L, &S, in_all + off*HID, h, x1, h2, act, ao, ao_g, x_buf, x_alt,
-                              w_final, cos_t, sin_t, off, M, lazy, 0,
-                              (g_mode == 2 && run >= 0) ? stage : NULL, NULL, NULL);
+                              w_final, cos_t, sin_t, off, M, M, lazy, 0,
+                              (g_mode == 2 && run >= 0) ? stage : NULL, NULL, NULL, NULL);
             double dt = now_ms() - t0;
             if (g_mode == 2) printf("PROFILE RUN %2d dt=%.1f quant=%.1f npu=%.1f dequant=%.1f\n",
                                     run, dt, g_quant_ms, g_npu_ms, g_dequant_ms);
@@ -1077,7 +1081,9 @@ int main(int argc, char **argv) {
  * for handoff to M=1 decode (e5_load_state).
  * ============================================================================ */
 #ifdef E10_LIB
+#ifndef E10M
 #define E10M 64
+#endif
 static Layer E10L[NL];
 static Session E10S;
 static float *E10cos_t, *E10sin_t, *E10w_final;
@@ -1128,6 +1134,11 @@ int e4b_init(const char *dir, int core0){
     E10h2=(float*)malloc(E10M*HID*sizeof(float)); E10act=(float*)malloc(E10M*FFN*sizeof(float));
     E10ao=(float*)malloc(E10M*HID*sizeof(float)); E10ao_g=(float*)malloc(E10M*HID*sizeof(float));
     E10x_buf=(float*)malloc(E10M*HID*sizeof(float)); E10x_alt=(float*)malloc(E10M*HID*sizeof(float));
+    if(!getenv("E4B_NO_LMHEAD")){
+        int lr=lm_head_load(dir,1);
+        if(lr<0){printf("E10 LMHEAD LOAD FAIL\n");return 1;}
+        printf("E10 LMHEAD loaded=%d\n",lr); fflush(stdout);
+    }
     E10_ready=1;
     printf("E10 PREFILL READY M=%d core0=%d\n",E10M,core0); fflush(stdout);
     return 0;
@@ -1144,11 +1155,46 @@ double e4b_prefill(const float *x_in, int ntok){
         float pad[E10M*HID]; memset(pad,0,sizeof(pad));
         memcpy(pad,x_in+(size_t)off*HID,(size_t)m*HID*sizeof(float));
         forward_chunk(E10L,&E10S,pad,E10h,E10x1,E10h2,E10act,E10ao,E10ao_g,
-                      E10x_buf,E10x_alt,E10w_final,E10cos_t,E10sin_t,off,E10M,0,0,
-                      NULL,NULL,NULL);
+                      E10x_buf,E10x_alt,E10w_final,E10cos_t,E10sin_t,off,E10M,m,0,0,
+                      NULL,NULL,NULL,NULL);
+        E10_pos=off+m;
     }
-    E10_pos=ntok;
     return now_ms()-t0;
+}
+
+/* One auto-regressive token using the SAME M-weight subgraphs (active=1 CPU path).
+ * out_hidden receives [L0,L16,L23] hidden states (3*HID) for Talker when non-NULL. */
+int e4b_step_one(const float *x, float *out_hidden, int *out_tok){
+    int off=E10_pos;
+    forward_chunk(E10L,&E10S,x,E10h,E10x1,E10h2,E10act,E10ao,E10ao_g,
+                  E10x_buf,E10x_alt,E10w_final,E10cos_t,E10sin_t,off,E10M,1,0,0,
+                  NULL,NULL,NULL,out_hidden);
+    E10_pos++;
+    int best=-1; float bv=-1e30f;
+    if(g_lm){
+        float alpha = getenv("E10_LM_ALPHA") ? atof(getenv("E10_LM_ALPHA")) : 0.5f;
+        float ha[HID]; for(int d=0;d<HID;d++) ha[d]=E10h[d]*alpha;
+        for(int k=0;k<LMHEAD_SPLIT;k++){
+            RK *r=&g_lm[k];
+            float sc=qnt_scale(&r->ia);
+            int zp=(r->ia.qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC)?r->ia.zp:0;
+            if(r->ia.type==RKNN_TENSOR_INT8) neon_quant8(ha,(signed char*)r->imem->virt_addr,(int)r->isz,sc,zp);
+            else if(r->ia.type==RKNN_TENSOR_FLOAT16){unsigned short*p=(unsigned short*)r->imem->virt_addr;
+                for(size_t i=0;i<r->isz/2;i++) p[i]=f2half(ha[i]);}
+            else memcpy(r->imem->virt_addr,ha,r->isz);
+            rknn_run(r->ctx,NULL);
+            float osc=qnt_scale(&r->oa[0]);
+            int ozp=(r->oa[0].qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC)?r->oa[0].zp:0;
+            signed char *op=(signed char*)r->omem[0]->virt_addr;
+            float *fp=(float*)r->omem[0]->virt_addr;
+            for(int v=0;v<VCHUNK;v++){
+                float val=(r->oa[0].type==RKNN_TENSOR_INT8)?((float)(op[v]-ozp)*osc/alpha):(fp[v]/alpha);
+                if(val>bv){bv=val;best=k*VCHUNK+v;}
+            }
+        }
+    }
+    if(out_tok)*out_tok=best;
+    return best;
 }
 
 /* Release all 96 M=64 NPU contexts after prefill so Talker can load lazily. */
@@ -1194,6 +1240,50 @@ int e4b_save_state(const char *sd){
             dump_f32(sd,c,E10S.conv_hist[i],3*QKV);
         }
     }
+    return 0;
+}
+
+static int read_f32(const char *dir,const char *name,float *dst,size_t n){
+    char p[640]; snprintf(p,sizeof(p),"%s/%s.bin",dir,name);
+    FILE *f=fopen(p,"rb"); if(!f)return 1;
+    size_t got=fread(dst,sizeof(float),n,f); fclose(f); return got!=n;
+}
+static int read_i32(const char *dir,const char *name,int *v){
+    char p[640]; snprintf(p,sizeof(p),"%s/%s.bin",dir,name);
+    FILE *f=fopen(p,"rb"); if(!f)return 1;
+    int ok=(fread(v,sizeof(int),1,f)==1); fclose(f); return !ok;
+}
+
+int e4b_load_state(const char *sd){
+    char p[640],n[64];
+    int pos=0;
+    if(read_i32(sd,"state_pos",&pos))return 1;
+    session_reset(&E10S);
+    E10_pos=pos;
+    for(int i=0;i<NL;i++){
+        snprintf(n,sizeof(n),"L%02d",i);
+        if(E10L[i].full){
+            char k[96],vv[96],l[96];
+            snprintf(k,sizeof(k),"k_cache_%s",n);
+            snprintf(vv,sizeof(vv),"v_cache_%s",n);
+            snprintf(l,sizeof(l),"kv_len_%s",n);
+            int kl=0; if(read_i32(sd,l,&kl))return 1;
+            if(kl>MAXSEQ)return 1;
+            E10S.kv_len[i]=kl;
+            if(kl>0){
+                if(read_f32(sd,k,E10S.k_cache[i],(size_t)kl*HKV*HD))return 1;
+                if(read_f32(sd,vv,E10S.v_cache[i],(size_t)kl*HKV*HD))return 1;
+            }
+        }else{
+            char g[96],c[96];
+            snprintf(g,sizeof(g),"gdn_state_%s",n);
+            snprintf(c,sizeof(c),"conv_hist_%s",n);
+            if(read_f32(sd,g,E10S.gdn_state[i],(size_t)H*D*D))return 1;
+            if(read_f32(sd,c,E10S.conv_hist[i],(size_t)3*QKV))return 1;
+            E10S.has_state[i]=1;
+        }
+    }
+    printf("E10 STATE LOADED pos=%d\n",pos); fflush(stdout);
     return 0;
 }
 #endif /* E10_LIB */

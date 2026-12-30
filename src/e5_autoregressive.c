@@ -694,6 +694,29 @@ int e5_load_state(const char *dir){
     return 0;
 }
 
+int e5_save_state(const char *dir){
+    write_i32(dir,"state_pos",TK.pos);
+    for(int i=0;i<NL;i++){
+        char n[64]; snprintf(n,sizeof(n),"L%02d",i);
+        if(TK.L[i].full){
+            char k[96],v[96],l[96];
+            snprintf(k,sizeof(k),"k_cache_%s",n);
+            snprintf(v,sizeof(v),"v_cache_%s",n);
+            snprintf(l,sizeof(l),"kv_len_%s",n);
+            write_f32(dir,k,TK.kcache[i/4],(size_t)TK.pos*HKV*HD);
+            write_f32(dir,v,TK.vcache[i/4],(size_t)TK.pos*HKV*HD);
+            write_i32(dir,l,TK.pos);
+        }else{
+            char g[96],c[96];
+            snprintf(g,sizeof(g),"gdn_state_%s",n);
+            snprintf(c,sizeof(c),"conv_hist_%s",n);
+            write_f32(dir,g,TK.gdn_state[i],(size_t)H*D*D);
+            write_f32(dir,c,TK.conv_hist[i],(size_t)3*QKV);
+        }
+    }
+    return 0;
+}
+
 /* Returns next token (or -1 on error); fills feat6144=[L0,L16,L23] if non-NULL.
  * custom_emb: if non-NULL, use this HID-dim vector instead of token embedding
  * (used for injecting 64 visual tokens into Thinker's input sequence). */
