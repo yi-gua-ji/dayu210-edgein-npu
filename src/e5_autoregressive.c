@@ -744,13 +744,22 @@ int e5_step(int tok, const float *custom_emb, float *feat6144, int skip_lm){
     int best=-1;
     if(TK.has_lm && !skip_lm){
         rmsnorm(x,TK.w_final,h,HID);
+        float lm_alpha = getenv("E10_LM_ALPHA") ? atof(getenv("E10_LM_ALPHA")) : 0.5f;
+        if(lm_alpha>0 && lm_alpha<1) for(int d=0;d<HID;d++) h[d]*=lm_alpha;
+        if(getenv("E10_HEAD_DIAG")){
+            double n2=0; for(int d=0;d<HID;d++) n2+=h[d]*h[d];
+            double x2=0; for(int d=0;d<HID;d++) x2+=(double)x[d]*x[d];
+            printf("E10 HEAD_DIAG pos=%d x_norm=%.4f h_norm=%.4f\n",pos,sqrt(x2),sqrt(n2)); fflush(stdout);
+            FILE *df=fopen("/data/local/tmp/rkllm-npu/e10_final_h.bin","wb");
+            if(df){fwrite(h,sizeof(float),HID,df);fclose(df);}
+        }
         best=0; float bv=-1e30f;
         for(int k=0;k<LMS;k++){
             rk_run(&TK.lm[k],h);
             signed char *o=(signed char*)TK.lm[k].omem[0]->virt_addr;
             float sc=TK.lm[k].osc[0]; int zp=TK.lm[k].ozp[0];
             for(int v=0;v<VCHUNK;v++){
-                float val=(float)(o[v]-zp)*sc;
+                float val=(float)(o[v]-zp)*sc/lm_alpha;
                 if(val>bv){bv=val;best=k*VCHUNK+v;}
             }
         }

@@ -34,9 +34,21 @@
 
 因此 80 token 的 M=1 预填充耗约 27 s，是首声延迟的主要来源（而 M=64 批量预填充 64 token 仅约 0.6 s）。
 
-### 2. 自研 Thinker 的 LM Head 尚未通过真实文本生成验收
+### 2. LM Head 输出 INT8 饱和：已定位并修复（E10.3）
 
-纯文本 prompt `<|im_start|>user\n你好，请介绍一下你自己。<|im_end|>\n<|im_start|>assistant\n` 的板端输出为 `2,0,0,0,0,`，与预期中文无关。这说明当前 32 分片 W8A8 LM Head（或上游隐藏态累积误差）尚未能替代 RKLLM 的文本生成；E9.4 用 RKLLM 生成文本、再让 Thinker 提 E6 隐藏态是有必要的，但这是「两次前向」，无法做到官方那种 Thinker 一次前向同时产出文本与 Talker 隐藏态。
+纯文本 prompt `<|im_start|>user\n你好，请介绍一下你自己。<|im_end|>\n<|im_start|>assistant\n` 原输出 `2,0,0,0,0,`。逐层对照定位结果：
+
+- 板端 final hidden 范数 `146.91` vs PyTorch 参考 `149.21`，用 PyTorch 权重对板端 hidden 打分 top-1 为 `248068 (<think>)`，与参考一致 → **24 层 Thinker 主体正确**；
+- `src/e10_lm_probe.c` 单独测 32 分片 LM Head：分片 31 的 `248068` 对应 logit 板端 `10.5767` vs PyTorch `17.4866`，其余 7759 个输出 cos `0.99798`、RMS 误差 `0.278`；
+- `10.5767 = (127 - (-9)) × 0.07777`，即**输出 INT8 饱和**（校准集 `e5-lmhead/cal` final hidden 范数仅 124.8，真实 prompt 的长尾 logit 超出量程被截断到 127）。
+
+**免重导修复**：MatMul 线性，输入乘 `E10_LM_ALPHA=0.5`、输出 logits 除以 `0.5`（已在 `src/e5_autoregressive.c` 的 `e5_step` 实现）。实测首个 token `248068 (<think>)` 与 PyTorch 参考完全一致，随后生成 `<think>\n\n</think>\n\n我是一通…` 连贯中文；`alpha=0.6` 时分片 31 该 logit 恢复到 `17.4983`（参考 `17.4866`）。
+
+### INT4 可行性核查（回答「INT4 会不会降性能」）
+
+- 速度上 INT4 是**提升**而非下降：M=1 decode 受 DDR 读带宽限制，权重减半理论接近 2×；精度上分组 INT4 通常损失较小，但需实测。
+- **但当前工具链无法把自研 Thinker 的 96 个 RKNN 子图导出为 INT4**：实测 `rknn-toolkit2 2.3.2` 对 `rk3588` 仅允许 `w8a8`（`w4a16/w8a16` 均报 `not support in 'rk3588'`）；官方 release notes 显示 2.3.0 的 `w4a16` 只支持 RK3576、2.5.0 的 `w4a8/w4a16` MatMul 只支持 RK3562。
+- `rkllm-toolkit 1.3.1` 的 `w4a16_g32/g64/g128` 支持 RK3588，可用于把 `model.rkllm` 从 2.8 GB 降到约 1.5 GB，但 RKLLM 不暴露隐藏态，不能替代自研 Thinker 的统一前向。
 
 ## 与官方定制 runtime 的真实差距
 
@@ -44,7 +56,7 @@
 
 ## 下一步（按投入产出排序）
 
-1. **修 Thinker 真实文本生成**：用 PyTorch 参考逐项对照 final norm 与 LM Head 32 分片输出，定位 `2,0,0,` 的根因；这是把文本 + E6 合并成一次前向的前提。
-2. **Thinker M=1 改 INT4**：权重从 1811 MB 降到约 900 MB，腾出约 900 MB 空间容纳 M=64 预填充，首声可从 32.9 s 压到约 3 s；同时缓解 DDR 带宽墙。
-3. **若 INT4 后仍有余量**：把 M=64 预填充与 M=1 解码放进同一进程，去掉状态文件的磁盘往返。
+1. **LM Head 抗饱和已修复**，使「Thinker 一次前向同时产出文本 + E6 隐藏态」成为可能；下一步去掉 RKLLM 二次前向，直接由常驻 Thinker 生成回答并驱动 Talker/Codec。
+2. **解决 4 GB NPU 内存池约束**：要么自研 RK3588 INT4/INT4-like 反量化 kernel（工具链不支持 RK3588 w4a16），要么将 M=64 预填充改为独立进程并通过状态文件交接（E7.1 格式已验证），使首声从 32.9 s 降到约 3 s。
+3. **长运行稳定性**：12 token 连续生成时服务进程在 `E10 CONN` 后静默退出，需加进程级看门狗与重启恢复。
 4. E10.4 全双工决策（StateHead/DecisionHead）接入常驻服务，恢复真实语义打断。

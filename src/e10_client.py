@@ -1,6 +1,7 @@
 """E10 resident streaming client: sends real vision embeddings + question,
 receives token-level text and board-native PCM audio in real time."""
-import argparse, socket, struct, time, wave
+import argparse, socket, struct, time, wave, sys
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import numpy as np
 from transformers import AutoTokenizer
 
