@@ -8,7 +8,7 @@ JSON item format:
   {"t": 3.0, "question": "...", "answer": "...", "first_audio_ms": 5048,
    "vision_ms": 902, "prefill_ms": 25689, "pcm": "/path/to/pcm.wav"}
 """
-import os, json, argparse, subprocess, asyncio, wave
+import os, json, argparse, subprocess, asyncio, wave, zlib
 from math import gcd
 import numpy as np
 import soundfile as sf
@@ -29,6 +29,8 @@ VOICE_MODEL = "zh-CN-XiaoxiaoNeural"
 
 def load_audio(path, sr=SR):
     with av.open(path) as c:
+        if not c.streams.audio:
+            return np.zeros(0, np.float32)
         chunks = []
         for frame in c.decode(audio=0):
             arr = frame.to_ndarray().astype(np.float32)
@@ -74,23 +76,31 @@ def main():
         for i, it in enumerate(items):
             for k, text, voice in [("u", it["question"], VOICE_USER),
                                    ("m", it["answer"], VOICE_MODEL)]:
-                wav = f"{AUDIO_DIR}/e115_{i}_{k}.wav"
+                tag = f"{i}_{k}_{zlib.crc32(text.encode('utf-8')) & 0xffff}"
+                wav = f"{AUDIO_DIR}/e115_{tag}.wav"
                 if os.path.exists(wav):
                     continue
-                mp3 = f"{AUDIO_DIR}/e115_{i}_{k}.mp3"
+                mp3 = f"{AUDIO_DIR}/e115_{tag}.mp3"
                 for _ in range(3):
                     try:
                         await edge_tts.Communicate(text, voice).save(mp3)
                         sf.write(wav, load_audio(mp3), SR)
                         break
                     except Exception as e:
-                        print(f"E115 TTS retry {i}_{k}: {e}", flush=True)
+                        print(f"E115 TTS retry {tag}: {e}", flush=True)
                         await asyncio.sleep(1)
     asyncio.run(synth())
 
-    bed = load_audio(a.promo)
     mix = np.zeros(int((dur + 2) * SR), np.float32)
+    speech = np.zeros_like(mix)
     voice_mask = np.zeros(len(mix), np.float32)
+    bed = load_audio(a.promo)
+    if len(bed) == 0:
+        t = np.arange(len(mix), dtype=np.float32) / SR
+        bed = (0.50 * np.sin(2 * np.pi * 130.81 * t)
+               + 0.30 * np.sin(2 * np.pi * 196.00 * t)
+               + 0.20 * np.sin(2 * np.pi * 261.63 * t)) * (0.65 + 0.35 * np.sin(2 * np.pi * 0.05 * t)) * 0.09
+        print("E115 promo has no audio stream -> ambient bed", flush=True)
     n = min(len(bed), len(mix))
     mix[:n] = bed[:n]
     ass = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1280", "PlayResY: 720",
@@ -102,24 +112,30 @@ def main():
 
     for i, it in enumerate(items):
         t0 = float(it["t"])
-        q = load_audio(f"{AUDIO_DIR}/e115_{i}_u.wav")
-        ans = load_audio(f"{AUDIO_DIR}/e115_{i}_m.wav")
+        tag = f"{i}_u_{zlib.crc32(it['question'].encode('utf-8')) & 0xffff}"
+        tagm = f"{i}_m_{zlib.crc32(it['answer'].encode('utf-8')) & 0xffff}"
+        q = load_audio(f"{AUDIO_DIR}/e115_{tag}.wav")
+        ans = load_audio(f"{AUDIO_DIR}/e115_{tagm}.wav")
         fa = float(it.get("first_audio_ms", 5000)) / 1000.0
         iq = int(t0 * SR)
         ia = int((t0 + fa) * SR)
-        for buf, i0 in [(q, iq), (ans, ia)]:
-            i1 = min(len(mix), i0 + len(buf))
+
+        def add(buf, i0, amp):
+            i1 = min(len(speech), i0 + len(buf))
             if i1 > i0:
-                mix[i0:i1] += buf[:i1 - i0] * 0.95
+                speech[i0:i1] += buf[:i1 - i0] * amp
                 voice_mask[max(0, i0 - 2400):min(len(mix), i1 + 2400)] = 1.0
+
+        add(q, iq, 0.95)
+        pcm_dur = 0.0
         if it.get("pcm") and os.path.exists(it["pcm"]):
             pcm = load_audio(it["pcm"])
-            ip = ia
-            i1 = min(len(mix), ip + len(pcm))
-            if i1 > ip:
-                mix[ip:i1] += pcm[:i1 - ip] * 1.15
-                print(f"E115 BOARD PCM item={i} dur={len(pcm)/SR:.2f}s", flush=True)
-        t_end = min(dur, t0 + max(8.0, fa + len(ans) / SR + 1.0))
+            add(pcm, ia, 1.15)
+            pcm_dur = len(pcm) / SR
+            print(f"E115 BOARD PCM item={i} dur={pcm_dur:.2f}s", flush=True)
+        # board-native Talker/Codec voice first, then TTS reading of the full answer
+        add(ans, ia + int((pcm_dur + 0.12) * SR), 0.85)
+        t_end = min(dur, t0 + max(8.0, fa + pcm_dur + len(ans) / SR + 1.0))
         ass.append(f"Dialogue: 0,{ass_time(t0)},{ass_time(t0+2.8)},Sub,,0,0,0,,真人：{it['question']}")
         ass.append(f"Dialogue: 0,{ass_time(t0+fa)},{ass_time(t_end)},Sub,,0,0,0,,板端：{it['answer']}")
         meta = (f"DAYU210 真实NPU · 视觉 {it.get('vision_ms',0):.0f} ms · "
@@ -127,8 +143,8 @@ def main():
         ass.append(f"Dialogue: 1,{ass_time(t0)},{ass_time(t_end)},Meta,,0,0,0,,{meta}")
 
     smooth = uniform_filter1d(voice_mask, size=int(0.15 * SR))
-    gain = 0.38 * (1.0 - smooth) + 0.09 * smooth
-    mix = mix * gain
+    gain = 1.0 - 0.80 * smooth
+    mix = mix * gain + speech
     pk = float(np.abs(mix).max())
     if pk > 0.95:
         mix *= 0.95 / pk

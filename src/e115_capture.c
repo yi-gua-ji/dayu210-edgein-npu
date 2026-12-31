@@ -79,16 +79,16 @@ int main(int argc, char **argv) {
         read_line(fd, line, sizeof(line));
         char vtime[64] = ""; sscanf(line, "VTIME %63s", vtime);
 
-        char *p = cmd; int off = snprintf(cmd, sizeof(cmd), "PREFILL %d ", npre); p = cmd + off;
-        for (int k = 0; k < npre; k++) off += snprintf(p + off, sizeof(cmd) - off, "%d%s", pre[k], k + 1 < npre ? " " : "\n");
+        int off = snprintf(cmd, sizeof(cmd), "PREFILL %d ", npre);
+        for (int k = 0; k < npre; k++) off += snprintf(cmd + off, sizeof(cmd) - off, "%d%s", pre[k], k + 1 < npre ? " " : "\n");
         send_all(fd, cmd, off);
         read_line(fd, line, sizeof(line));
         char ptime[64] = ""; sscanf(line, "PREFILL %63s", ptime);
         printf("E115 [%d] VISION=%s PREFILL=%s\n", i, vtime, ptime); fflush(stdout);
 
         double t0 = now_ms(), first_audio = -1, inc = -1, gen = 0, talk = 0;
-        off = snprintf(cmd, sizeof(cmd), "ASK %d %d ", nask, max_new); p = cmd + off;
-        for (int k = 0; k < nask; k++) off += snprintf(p + off, sizeof(cmd) - off, "%d%s", ask[k], k + 1 < nask ? " " : "\n");
+        off = snprintf(cmd, sizeof(cmd), "ASK %d %d ", nask, max_new);
+        for (int k = 0; k < nask; k++) off += snprintf(cmd + off, sizeof(cmd) - off, "%d%s", ask[k], k + 1 < nask ? " " : "\n");
         send_all(fd, cmd, off);
 
         snprintf(path, sizeof(path), "%s/e115_tok_%d.txt", dir, i);
